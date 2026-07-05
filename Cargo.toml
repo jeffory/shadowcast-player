@@ -28,6 +28,7 @@ log = "0.4"
 shadowcast-core = { path = "shadowcast-core" }
 shadowcast-plugin-logger = { path = "plugins/example-logger", optional = true }
 toml = "0.8"
+keepawake = "0.6.0"
 
 [features]
 default = ["example-logger"]
