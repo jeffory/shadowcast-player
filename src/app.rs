@@ -85,6 +85,14 @@ pub struct App {
     stats_ticker: StatsTicker,
     last_stats_snapshot: Option<StatsSnapshot>,
     stats_enabled: bool,
+    /// Sleep/display-sleep inhibitor, held while a source is streaming
+    /// (playback) or a recording is in progress. `None` when idle; dropping
+    /// the guard releases the inhibitor. See [`App::update_wake_lock`].
+    wake_lock: Option<keepawake::KeepAwake>,
+    /// Set when acquiring `wake_lock` failed for the current awake episode, so
+    /// we don't retry (and re-log) every frame. Cleared when the machine is
+    /// allowed to sleep again, letting the next episode try afresh.
+    wake_lock_failed: bool,
 }
 
 impl Drop for App {
@@ -138,6 +146,46 @@ impl App {
             stats_ticker: StatsTicker::new(),
             last_stats_snapshot: None,
             stats_enabled: false,
+            wake_lock: None,
+            wake_lock_failed: false,
+        }
+    }
+
+    /// Reconciles the sleep inhibitor with the current playback/recording
+    /// state: acquires the guard when a source is streaming or a recording is
+    /// running, and releases it once the machine may sleep again. Called once
+    /// per frame; acquisition/release only happen on state transitions, so the
+    /// steady-state cost is a couple of boolean checks.
+    fn update_wake_lock(&mut self) {
+        let want = should_inhibit_sleep(self.source_connected, self.toolbar.is_recording);
+        if want {
+            if self.wake_lock.is_none() && !self.wake_lock_failed {
+                match keepawake::Builder::default()
+                    .display(true)
+                    .idle(true)
+                    .sleep(true)
+                    .reason("Live view / recording")
+                    .app_name("shadowcast-player")
+                    .app_reverse_domain("io.github.shadowcast")
+                    .create()
+                {
+                    Ok(guard) => {
+                        self.wake_lock = Some(guard);
+                        log::debug!("Sleep inhibitor engaged");
+                    }
+                    Err(e) => {
+                        // Best-effort: log once, then don't hammer the OS/D-Bus
+                        // every frame for the rest of this awake episode.
+                        self.wake_lock_failed = true;
+                        log::warn!("Failed to inhibit sleep: {:#}", e);
+                    }
+                }
+            }
+        } else {
+            if self.wake_lock.take().is_some() {
+                log::debug!("Sleep inhibitor released");
+            }
+            self.wake_lock_failed = false;
         }
     }
 
@@ -756,6 +804,12 @@ impl ApplicationHandler for App {
                     self.toolbar.scale_mode_changed = false;
                 }
 
+                // Keep the machine (and display) awake while streaming or
+                // recording; release it when the source drops or recording
+                // stops. Done after the frame/recording state above has
+                // settled for this frame.
+                self.update_wake_lock();
+
                 // Poll plugin commands
                 if let Some(host) = &self.plugin_host {
                     for cmd in host.poll_commands() {
@@ -969,6 +1023,13 @@ impl ApplicationHandler for App {
     }
 }
 
+/// Whether the machine should be kept awake. True while a live source is
+/// streaming (playback) or a recording is in progress — either activity is
+/// non-interactive video work the OS would otherwise idle-sleep through.
+fn should_inhibit_sleep(source_connected: bool, is_recording: bool) -> bool {
+    source_connected || is_recording
+}
+
 /// Draw the frame-stats overlay at the top-left corner. Toggled with F12.
 fn draw_stats_overlay(ctx: &egui::Context, snapshot: Option<StatsSnapshot>) {
     egui::Area::new(egui::Id::new("frame_stats_overlay"))
@@ -1032,4 +1093,29 @@ fn draw_stats_overlay(ctx: &egui::Context, snapshot: Option<StatsSnapshot>) {
                     }
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_inhibit_sleep;
+
+    #[test]
+    fn idle_allows_sleep() {
+        // No source, not recording → machine may sleep.
+        assert!(!should_inhibit_sleep(false, false));
+    }
+
+    #[test]
+    fn streaming_inhibits_sleep() {
+        // Live source connected (playback) → stay awake.
+        assert!(should_inhibit_sleep(true, false));
+    }
+
+    #[test]
+    fn recording_inhibits_sleep() {
+        // Recording in progress → stay awake even if source flag is momentarily
+        // false (e.g. a transient capture hiccup mid-recording).
+        assert!(should_inhibit_sleep(false, true));
+        assert!(should_inhibit_sleep(true, true));
+    }
 }
