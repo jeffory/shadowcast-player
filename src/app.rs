@@ -83,6 +83,10 @@ pub struct App {
     config: AppConfig,
     plugin_host: Option<PluginHost>,
     quit_requested: bool,
+    /// One-time session init (device discovery, plugins) has run. Graphics
+    /// init runs on every `resumed` (Android recreates the window each time),
+    /// session init must not.
+    session_initialized: bool,
     stats: Arc<FrameStats>,
     stats_ticker: StatsTicker,
     last_stats_snapshot: Option<StatsSnapshot>,
@@ -145,6 +149,7 @@ impl App {
             config: AppConfig::load(),
             plugin_host: None,
             quit_requested: false,
+            session_initialized: false,
             stats: Arc::new(FrameStats::default()),
             stats_ticker: StatsTicker::new(),
             last_stats_snapshot: None,
@@ -435,11 +440,12 @@ impl App {
             }
         }
     }
-}
 
-impl ApplicationHandler for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        // Create window
+    /// Creates the window, wgpu renderer, and egui state. Runs on every
+    /// `resumed` — on Android the OS destroys and recreates the native window
+    /// across background/foreground transitions. Returns false on fatal error
+    /// (event loop exit already requested).
+    fn init_graphics(&mut self, event_loop: &ActiveEventLoop) -> bool {
         let attrs = Window::default_attributes()
             .with_title("shadowcast-player")
             .with_inner_size(LogicalSize::new(1920u32, 1080u32))
@@ -450,21 +456,19 @@ impl ApplicationHandler for App {
             Err(e) => {
                 log::error!("Failed to create window: {}", e);
                 event_loop.exit();
-                return;
+                return false;
             }
         };
 
-        // Create DisplayRenderer
         let renderer = match pollster::block_on(DisplayRenderer::new(window.clone())) {
             Ok(r) => r,
             Err(e) => {
                 log::error!("Failed to create renderer: {}", e);
                 event_loop.exit();
-                return;
+                return false;
             }
         };
 
-        // Create egui state and renderer
         let egui_state = egui_winit::State::new(
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -479,7 +483,17 @@ impl ApplicationHandler for App {
 
         self.egui_state = Some(egui_state);
         self.egui_renderer = Some(egui_renderer);
+        self.renderer = Some(renderer);
+        window.set_visible(true);
+        window.request_redraw();
+        self.window = Some(window);
+        true
+    }
 
+    /// One-time app session setup: device discovery, video/audio capture,
+    /// plugin host, initial events. Reconnection after this is handled by the
+    /// per-frame `try_reconnect` polling.
+    fn init_session(&mut self) {
         // Discover the ShadowCast device
         let capture_device = device::find_shadowcast();
 
@@ -563,11 +577,39 @@ impl ApplicationHandler for App {
                 });
             }
         }
+    }
+}
 
-        // Store renderer and window, make visible
-        self.renderer = Some(renderer);
-        window.set_visible(true);
-        self.window = Some(window);
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.init_graphics(event_loop) {
+            return;
+        }
+        if !self.session_initialized {
+            self.init_session();
+            self.session_initialized = true;
+        }
+    }
+
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        // Android only (winit never calls this on desktop): the ANativeWindow
+        // is about to be destroyed. Drop GPU/egui resources before the window,
+        // mirroring the ordering in `Drop for App`. Also stop capture — the
+        // USB device may vanish while backgrounded, and streaming into a dead
+        // surface wastes battery.
+        log::info!("Suspended: releasing window, GPU resources, and capture");
+        self.egui_renderer = None;
+        self.egui_state = None;
+        self.renderer = None;
+        self.window = None;
+        if let Some(video) = &mut self.video_source {
+            let _ = video.stop();
+        }
+        self.video_source = None;
+        self.audio_source = None;
+        self.source_connected = false;
+        self.audio_connected = false;
+        self.last_frame_data = None;
     }
 
     fn window_event(
@@ -680,6 +722,13 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::RedrawRequested => {
+                // Between suspended() and the next resumed() there is no
+                // window/surface; a stale RedrawRequested must not touch
+                // capture or GPU state.
+                if self.window.is_none() || self.renderer.is_none() {
+                    return;
+                }
+
                 let frame_start = Instant::now();
 
                 // 1. Get next video frame, or try to reconnect
