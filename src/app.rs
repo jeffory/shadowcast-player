@@ -469,6 +469,12 @@ impl App {
             }
         };
 
+        // Recreate the egui context together with the egui renderer: texture
+        // deltas are incremental per-context, so a fresh renderer paired with
+        // a context that already drained its font-atlas delta would never
+        // receive it (Android recreates the renderer on every resume).
+        self.egui_ctx = egui::Context::default();
+
         let egui_state = egui_winit::State::new(
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,
