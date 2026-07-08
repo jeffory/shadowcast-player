@@ -94,11 +94,17 @@ pub struct App {
     /// Sleep/display-sleep inhibitor, held while a source is streaming
     /// (playback) or a recording is in progress. `None` when idle; dropping
     /// the guard releases the inhibitor. See [`App::update_wake_lock`].
+    #[cfg(not(target_os = "android"))]
     wake_lock: Option<keepawake::KeepAwake>,
     /// Set when acquiring `wake_lock` failed for the current awake episode, so
     /// we don't retry (and re-log) every frame. Cleared when the machine is
     /// allowed to sleep again, letting the next episode try afresh.
+    #[cfg(not(target_os = "android"))]
     wake_lock_failed: bool,
+    /// Android: whether KEEP_SCREEN_ON is currently set (the analogue of
+    /// holding `wake_lock` on desktop).
+    #[cfg(target_os = "android")]
+    wake_lock_active: bool,
 }
 
 impl Drop for App {
@@ -154,8 +160,12 @@ impl App {
             stats_ticker: StatsTicker::new(),
             last_stats_snapshot: None,
             stats_enabled: false,
+            #[cfg(not(target_os = "android"))]
             wake_lock: None,
+            #[cfg(not(target_os = "android"))]
             wake_lock_failed: false,
+            #[cfg(target_os = "android")]
+            wake_lock_active: false,
         }
     }
 
@@ -164,6 +174,7 @@ impl App {
     /// running, and releases it once the machine may sleep again. Called once
     /// per frame; acquisition/release only happen on state transitions, so the
     /// steady-state cost is a couple of boolean checks.
+    #[cfg(not(target_os = "android"))]
     fn update_wake_lock(&mut self) {
         let want = should_inhibit_sleep(self.source_connected, self.toolbar.is_recording);
         if want {
@@ -194,6 +205,19 @@ impl App {
                 log::debug!("Sleep inhibitor released");
             }
             self.wake_lock_failed = false;
+        }
+    }
+
+    /// Android analogue of the keepawake inhibitor: toggles the
+    /// KEEP_SCREEN_ON window flag on playback/recording state transitions.
+    /// Same per-frame reconciliation contract as the desktop version.
+    #[cfg(target_os = "android")]
+    fn update_wake_lock(&mut self) {
+        let want = should_inhibit_sleep(self.source_connected, self.toolbar.is_recording);
+        if want != self.wake_lock_active {
+            crate::android::set_keep_screen_on(want);
+            self.wake_lock_active = want;
+            log::debug!("KEEP_SCREEN_ON {}", if want { "set" } else { "cleared" });
         }
     }
 
