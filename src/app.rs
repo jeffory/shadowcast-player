@@ -19,6 +19,7 @@ use crate::capture::format::{CaptureFormat, FramePixelFormat};
 use crate::capture::video::{PlatformVideoSource, VideoSource};
 use crate::config::AppConfig;
 use crate::plugin::PluginHost;
+#[cfg(not(target_os = "android"))]
 use crate::record::encoder::{Encoder, EncoderConfig, FfmpegEncoder};
 use crate::record::screenshot::take_screenshot;
 use crate::render::display::DisplayRenderer;
@@ -59,6 +60,7 @@ pub struct App {
     egui_ctx: egui::Context,
     video_source: Option<PlatformVideoSource>,
     audio_source: Option<CpalAudioSource>,
+    #[cfg(not(target_os = "android"))]
     encoder: Option<FfmpegEncoder>,
     video_frame_tx: Option<Sender<Arc<Vec<u8>>>>,
     toolbar: Toolbar,
@@ -122,6 +124,7 @@ impl App {
             egui_ctx: egui::Context::default(),
             video_source: None,
             audio_source: None,
+            #[cfg(not(target_os = "android"))]
             encoder: None,
             video_frame_tx: None,
             toolbar: Toolbar::new(),
@@ -189,6 +192,7 @@ impl App {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn start_recording(&mut self) {
         let (tx, rx) = crossbeam_channel::bounded::<Arc<Vec<u8>>>(4);
         self.video_frame_tx = Some(tx);
@@ -242,6 +246,7 @@ impl App {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn stop_recording(&mut self) {
         if let Some(audio) = &self.audio_source {
             audio.set_recording(false);
@@ -264,6 +269,17 @@ impl App {
 
         log::info!("Recording stopped");
     }
+
+    /// Recording is not supported on Android (no FFmpeg in the build). The
+    /// record button is hidden (`Toolbar::recording_enabled`), so this only
+    /// fires if a plugin issues StartRecording.
+    #[cfg(target_os = "android")]
+    fn start_recording(&mut self) {
+        log::warn!("Recording is not supported on Android");
+    }
+
+    #[cfg(target_os = "android")]
+    fn stop_recording(&mut self) {}
 
     fn handle_format_change(&mut self) {
         let Some(video) = &mut self.video_source else {
