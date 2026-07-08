@@ -13,7 +13,9 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use shadowcast_core::{AppCommand as PluginCommand, AppEvent, Frame as PluginFrame};
 
-use crate::capture::audio::{AudioSampleReceiver, AudioSource, CpalAudioSource};
+#[cfg(not(target_os = "android"))]
+use crate::capture::audio::AudioSampleReceiver;
+use crate::capture::audio::{AudioSource, CpalAudioSource};
 use crate::capture::device;
 use crate::capture::format::{CaptureFormat, FramePixelFormat};
 use crate::capture::video::{PlatformVideoSource, VideoSource};
@@ -749,6 +751,12 @@ impl ApplicationHandler for App {
                 if let Some(window) = &self.window {
                     window.set_cursor_visible(true);
                 }
+            }
+
+            WindowEvent::Touch(_) => {
+                // Reveal the toolbar on tap; egui-winit synthesizes pointer
+                // events from touches for widget interaction.
+                self.toolbar.on_mouse_move();
             }
 
             WindowEvent::RedrawRequested => {
