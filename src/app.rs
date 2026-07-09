@@ -75,6 +75,11 @@ pub struct App {
     source_error_count: u32,
     no_frame_count: u32,
     source_connected: bool,
+    /// Device is open and streaming but delivering no frames — the capture
+    /// card's HDMI input has no signal (e.g. the console is asleep). Distinct
+    /// from a disconnect: the source and audio stay alive, we just show a
+    /// "No signal" overlay and allow the machine to sleep again.
+    signal_lost: bool,
     audio_connected: bool,
     last_reconnect_attempt: Option<Instant>,
     last_audio_retry: Option<Instant>,
@@ -149,6 +154,7 @@ impl App {
             source_error_count: 0,
             no_frame_count: 0,
             source_connected: false,
+            signal_lost: false,
             audio_connected: false,
             last_reconnect_attempt: None,
             last_audio_retry: None,
@@ -178,7 +184,11 @@ impl App {
     /// steady-state cost is a couple of boolean checks.
     #[cfg(not(target_os = "android"))]
     fn update_wake_lock(&mut self) {
-        let want = should_inhibit_sleep(self.source_connected, self.toolbar.is_recording);
+        let want = should_inhibit_sleep(
+            self.source_connected,
+            self.signal_lost,
+            self.toolbar.is_recording,
+        );
         if want {
             if self.wake_lock.is_none() && !self.wake_lock_failed {
                 match keepawake::Builder::default()
@@ -215,7 +225,11 @@ impl App {
     /// Same per-frame reconciliation contract as the desktop version.
     #[cfg(target_os = "android")]
     fn update_wake_lock(&mut self) {
-        let want = should_inhibit_sleep(self.source_connected, self.toolbar.is_recording);
+        let want = should_inhibit_sleep(
+            self.source_connected,
+            self.signal_lost,
+            self.toolbar.is_recording,
+        );
         if want != self.wake_lock_active {
             crate::android::set_keep_screen_on(want);
             self.wake_lock_active = want;
@@ -640,6 +654,7 @@ impl ApplicationHandler for App {
         self.video_source = None;
         self.audio_source = None;
         self.source_connected = false;
+        self.signal_lost = false;
         self.audio_connected = false;
         self.last_frame_data = None;
     }
@@ -785,6 +800,10 @@ impl ApplicationHandler for App {
                                 self.source_connected = true;
                                 log::info!("Video source recovered");
                             }
+                            if self.signal_lost {
+                                self.signal_lost = false;
+                                log::info!("Video signal restored");
+                            }
                             self.last_frame_width = frame.width;
                             self.last_frame_height = frame.height;
                             self.last_frame_format = frame.pixel_format;
@@ -829,13 +848,18 @@ impl ApplicationHandler for App {
                             if self.no_frame_count >= NO_FRAME_DISCONNECT_THRESHOLD
                                 && self.source_connected
                             {
-                                log::warn!(
-                                    "Video source silent for {} redraws; treating as disconnected",
-                                    self.no_frame_count
-                                );
-                                self.source_connected = false;
-                                self.audio_connected = false;
-                                self.video_source = None;
+                                if !self.signal_lost {
+                                    log::warn!(
+                                        "Video source silent for {} redraws; no signal at the capture input",
+                                        self.no_frame_count
+                                    );
+                                }
+                                // The device is still attached and the stream
+                                // is open — do NOT tear down video or audio
+                                // (rebuilding them every 2s caused audible
+                                // audio pops and USB churn). Just blank the
+                                // display and flag the state.
+                                self.signal_lost = true;
                                 if let Some(renderer) = &mut self.renderer {
                                     renderer.clear_frame();
                                 }
@@ -854,6 +878,7 @@ impl ApplicationHandler for App {
                                 );
                                 self.source_connected = false;
                                 self.audio_connected = false;
+                                self.signal_lost = false;
                                 if let Some(host) = &self.plugin_host {
                                     host.distribute_event(AppEvent::DeviceDisconnected);
                                 }
@@ -1009,14 +1034,17 @@ impl ApplicationHandler for App {
                 // context run + tessellate + extra render pass, which is
                 // worth ~1-3 ms per frame on a 60 Hz timeline.
                 self.toolbar.tick();
-                let needs_egui =
-                    !self.source_connected || self.toolbar.visible || self.stats_enabled;
+                let needs_egui = !self.source_connected
+                    || self.signal_lost
+                    || self.toolbar.visible
+                    || self.stats_enabled;
 
                 if needs_egui {
                     let egui_state = self.egui_state.as_mut().unwrap();
                     let egui_renderer = self.egui_renderer.as_mut().unwrap();
 
                     let source_connected = self.source_connected;
+                    let signal_lost = self.signal_lost;
                     let stats_enabled = self.stats_enabled;
                     let stats_snapshot = self.last_stats_snapshot;
                     let raw_input = egui_state.take_egui_input(window);
@@ -1037,6 +1065,29 @@ impl ApplicationHandler for App {
                                         ui.label(
                                             egui::RichText::new(
                                                 "Connect a capture device to begin",
+                                            )
+                                            .size(14.0)
+                                            .color(egui::Color32::from_gray(100)),
+                                        );
+                                        ui.add_space(4.0);
+                                    });
+                                });
+                        } else if signal_lost {
+                            egui::Area::new(egui::Id::new("no_signal_overlay"))
+                                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                                .order(egui::Order::Background)
+                                .show(ctx, |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new("No signal")
+                                                .size(24.0)
+                                                .color(egui::Color32::from_gray(160)),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Check the HDMI source connected to the capture device",
                                             )
                                             .size(14.0)
                                             .color(egui::Color32::from_gray(100)),
@@ -1127,10 +1178,11 @@ impl ApplicationHandler for App {
 }
 
 /// Whether the machine should be kept awake. True while a live source is
-/// streaming (playback) or a recording is in progress — either activity is
-/// non-interactive video work the OS would otherwise idle-sleep through.
-fn should_inhibit_sleep(source_connected: bool, is_recording: bool) -> bool {
-    source_connected || is_recording
+/// actually delivering frames (playback) or a recording is in progress.
+/// A connected-but-signal-less source does NOT inhibit sleep — hours of
+/// "No signal" shouldn't keep the display burning.
+fn should_inhibit_sleep(source_connected: bool, signal_lost: bool, is_recording: bool) -> bool {
+    (source_connected && !signal_lost) || is_recording
 }
 
 /// Draw the frame-stats overlay at the top-left corner. Toggled with F12.
@@ -1205,20 +1257,28 @@ mod tests {
     #[test]
     fn idle_allows_sleep() {
         // No source, not recording → machine may sleep.
-        assert!(!should_inhibit_sleep(false, false));
+        assert!(!should_inhibit_sleep(false, false, false));
     }
 
     #[test]
     fn streaming_inhibits_sleep() {
         // Live source connected (playback) → stay awake.
-        assert!(should_inhibit_sleep(true, false));
+        assert!(should_inhibit_sleep(true, false, false));
     }
 
     #[test]
     fn recording_inhibits_sleep() {
         // Recording in progress → stay awake even if source flag is momentarily
         // false (e.g. a transient capture hiccup mid-recording).
-        assert!(should_inhibit_sleep(false, true));
-        assert!(should_inhibit_sleep(true, true));
+        assert!(should_inhibit_sleep(false, false, true));
+        assert!(should_inhibit_sleep(true, false, true));
+    }
+
+    #[test]
+    fn no_signal_allows_sleep() {
+        // Device attached but HDMI silent → let the machine sleep.
+        assert!(!should_inhibit_sleep(true, true, false));
+        // ...unless a recording is running.
+        assert!(should_inhibit_sleep(true, true, true));
     }
 }
