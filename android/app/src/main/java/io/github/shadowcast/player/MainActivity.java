@@ -94,14 +94,30 @@ public class MainActivity extends NativeActivity {
             registerReceiver(usbReceiver, filter);
         }
 
-        // Audio passthrough records from the USB capture card's mic route;
-        // request up front so the audio phase works without a re-launch.
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, 1);
+        // Android treats UVC (video-class) USB devices as cameras: without
+        // CAMERA the UsbUserPermissionManager refuses the device grant.
+        // RECORD_AUDIO covers the capture card's mic route (audio phase).
+        java.util.ArrayList<String> missing = new java.util.ArrayList<>();
+        for (String p : new String[] {Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO}) {
+            if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
+                missing.add(p);
+            }
+        }
+        if (!missing.isEmpty()) {
+            requestPermissions(missing.toArray(new String[0]), 1);
         }
 
         handleIntentOrScan(getIntent());
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        // CAMERA gates the USB device grant for UVC devices — retry the scan
+        // now that the user has answered.
+        if (connection == null) {
+            scanForShadowcast();
+        }
     }
 
     @Override

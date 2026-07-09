@@ -4,6 +4,9 @@
     <uses-feature
         android:name="android.hardware.usb.host"
         android:required="true" />
+    <!-- Android treats UVC (video-class) USB devices as cameras: without
+         CAMERA the UsbUserPermissionManager refuses the device grant. -->
+    <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <application
