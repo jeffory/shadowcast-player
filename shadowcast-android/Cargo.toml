@@ -8,7 +8,7 @@ publish = false
 # desktop `cargo build --workspace` never touches this crate and its
 # Android-only dependencies never participate in desktop feature unification.
 # Build with cargo-ndk, e.g.:
-#   cargo ndk -t arm64-v8a -p 29 -o android/app/src/main/jniLibs \
+#   cargo ndk -t arm64-v8a -P 29 -o android/app/src/main/jniLibs \
 #       build --release --manifest-path shadowcast-android/Cargo.toml
 [workspace]
 
