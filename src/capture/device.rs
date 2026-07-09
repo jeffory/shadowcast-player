@@ -404,15 +404,16 @@ fn enumerate_devices_windows() -> Vec<CaptureDevice> {
 #[cfg(target_os = "android")]
 fn find_shadowcast_android() -> Option<CaptureDevice> {
     use crate::capture::android_usb;
-    android_usb::current()
-        .filter(|a| a.vid == android_usb::SHADOWCAST_VID && a.pid == android_usb::SHADOWCAST_PID)
-        .map(|a| CaptureDevice {
-            name: "ShadowCast".to_string(),
-            video_path: format!("fd:{}", a.fd),
-            // Unused on Android: audio uses the system default input, which
-            // Android routes to an attached USB Audio Class device.
-            audio_matches: Vec::new(),
-        })
+    // MainActivity is the gatekeeper: it only opens devices matching the
+    // ShadowCast USB ID table (see device_filter.xml), so any registered
+    // attachment is a ShadowCast.
+    android_usb::current().map(|a| CaptureDevice {
+        name: "ShadowCast".to_string(),
+        video_path: format!("fd:{}", a.fd),
+        // Unused on Android: audio uses the system default input, which
+        // Android routes to an attached USB Audio Class device.
+        audio_matches: Vec::new(),
+    })
 }
 
 #[cfg(target_os = "android")]

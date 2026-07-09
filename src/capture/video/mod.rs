@@ -46,4 +46,6 @@ pub use mediafoundation::MediaFoundationSource as PlatformVideoSource;
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "android")]
+mod uvc_ffi;
+#[cfg(target_os = "android")]
 pub use android::UvcSource as PlatformVideoSource;

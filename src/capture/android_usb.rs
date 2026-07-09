@@ -3,13 +3,13 @@
 //! Android has no device enumeration for us to poll: `MainActivity` obtains
 //! USB permission, opens the device, and pushes the file descriptor here via
 //! JNI (`shadowcast-android/src/lib.rs`). `device::find_shadowcast` then
-//! reads it from the app's existing reconnect polling loop.
+//! reads it from the app's existing reconnect polling loop. The registry
+//! mutex is written from JNI-invoked threads, so a panic while holding it
+//! would otherwise poison it permanently; every access recovers from
+//! poisoning instead of unwrapping, so a single panicking attach/detach
+//! callback can't wedge the registry for the rest of the process.
 
 use std::sync::Mutex;
-
-/// Genki ShadowCast USB IDs.
-pub const SHADOWCAST_VID: u16 = 0x345f;
-pub const SHADOWCAST_PID: u16 = 0x2013;
 
 #[derive(Debug, Clone, Copy)]
 pub struct UsbAttachment {
@@ -30,16 +30,16 @@ pub fn on_attached(fd: i32, vid: u16, pid: u16) {
         vid,
         pid
     );
-    *ATTACHED.lock().unwrap() = Some(UsbAttachment { fd, vid, pid });
+    *ATTACHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(UsbAttachment { fd, vid, pid });
 }
 
 /// Called (via JNI) when the device detaches; the fd is about to be closed.
 pub fn on_detached() {
     log::info!("USB device detached");
-    *ATTACHED.lock().unwrap() = None;
+    *ATTACHED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Currently attached device, if any.
 pub fn current() -> Option<UsbAttachment> {
-    *ATTACHED.lock().unwrap()
+    *ATTACHED.lock().unwrap_or_else(|e| e.into_inner())
 }
