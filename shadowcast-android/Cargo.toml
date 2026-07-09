@@ -19,6 +19,10 @@ crate-type = ["cdylib"]
 
 [dependencies]
 shadowcast-player = { path = "..", default-features = false }
+# cpal's Android backend (oboe) is C++; link libc++_shared and let cargo-ndk
+# copy libc++_shared.so into jniLibs, otherwise dlopen fails at runtime with
+# "cannot locate symbol __cxa_pure_virtual".
+cpal = { version = "0.15", features = ["oboe-shared-stdcxx"] }
 winit = { version = "0.30", features = ["android-native-activity"] }
 jni = "0.21"
 log = "0.4"

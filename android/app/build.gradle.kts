@@ -48,6 +48,9 @@ val cargoBuild = tasks.register<Exec>("cargoBuild") {
         "-t", "arm64-v8a",
         "-t", "x86_64",
         "-P", "29",
+        // oboe (cpal's Android backend) is C++; link libc++_shared and copy
+        // it into jniLibs so dlopen can resolve __cxa_* symbols at runtime.
+        "--link-libcxx-shared",
         "-o", file("src/main/jniLibs").absolutePath,
         "build", "--release",
         "--manifest-path", "shadowcast-android/Cargo.toml",
