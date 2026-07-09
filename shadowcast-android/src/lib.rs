@@ -27,12 +27,17 @@ fn android_main(app: AndroidApp) {
     // android module.
     shadowcast_player::android::init(app.clone());
 
-    let event_loop = EventLoop::builder()
-        .with_android_app(app)
-        .build()
-        .expect("Failed to create event loop");
+    let event_loop = match EventLoop::builder().with_android_app(app).build() {
+        Ok(e) => e,
+        Err(e) => {
+            log::error!("Failed to create event loop: {e}");
+            return;
+        }
+    };
     let mut player = shadowcast_player::app::App::new();
-    event_loop.run_app(&mut player).expect("Event loop error");
+    if let Err(e) = event_loop.run_app(&mut player) {
+        log::error!("Event loop error: {e}");
+    }
 }
 
 /// MainActivity granted USB permission and opened the device. The fd is owned

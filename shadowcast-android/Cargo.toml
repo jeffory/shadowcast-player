@@ -10,6 +10,8 @@ publish = false
 # Build with cargo-ndk, e.g.:
 #   cargo ndk -t arm64-v8a -P 29 -o android/app/src/main/jniLibs \
 #       build --release --manifest-path shadowcast-android/Cargo.toml
+# Debug/emulator builds additionally need the x86_64 target:
+#   rustup target add x86_64-linux-android
 [workspace]
 
 [lib]

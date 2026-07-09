@@ -107,3 +107,10 @@ android/app/src/main/
 2. Android build: `cd android && ./gradlew assembleDebug`, install on an API 29+ arm64 device with USB-C OTG.
 3. Functional: plug ShadowCast → permission prompt → live video ≤ a few frames latency; audio passthrough; screenshot saved; screen never dims during playback and dims normally when unplugged; unplug/replug recovers via existing reconnect loop; home/resume and rotation don't crash.
 4. CI: android-check job green on PR; tagged release attaches signed APK.
+
+## Implementation notes (post-Phase 0+1)
+
+Deviations from this spec made during implementation (the plan and code are authoritative):
+- The `AndroidApp` handle lives in a `src/android.rs` module (`OnceLock`, initialized from `android_main`) instead of an `android_app` field on `App` + `App::new_android()`; storage-path helpers live there too (no separate `android_paths.rs`).
+- The Java shim is plain Java, not Kotlin — drops the Kotlin Gradle plugin entirely.
+- targetSdk/compileSdk are 36 (not 35); debug builds also package x86_64 for emulator testing.

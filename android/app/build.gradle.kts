@@ -20,8 +20,9 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Release signing is wired up in the CI/release phase; local
-            // release builds fall back to the debug key.
+            // Release signing is wired up in the CI/release phase; until then
+            // assembleRelease produces an unsigned APK (use assembleDebug for
+            // local installs).
         }
         debug {
             ndk {

@@ -184,6 +184,9 @@ impl AudioSource for CpalAudioSource {
         }
         #[cfg(not(target_os = "android"))]
         let matched: Vec<&cpal::Device> = {
+            // Collect all matching devices, then pick the best one.
+            // Prefer direct ALSA devices (hw:, front:) over plugin devices
+            // (sysdefault:, default) for lower latency.
             let match_names: Vec<String> =
                 self.device_names.iter().map(|s| s.to_lowercase()).collect();
             let mut matched: Vec<_> = match_names
@@ -195,6 +198,7 @@ impl AudioSource for CpalAudioSource {
                     })
                 })
                 .collect();
+            // Sort: prefer front: > hw: > plughw: > sysdefault: > others
             matched.sort_by_key(|d| {
                 let name = d.name().unwrap_or_default().to_lowercase();
                 if name.starts_with("front:") {
