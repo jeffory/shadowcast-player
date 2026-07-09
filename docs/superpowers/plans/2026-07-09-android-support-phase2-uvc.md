@@ -1,0 +1,1051 @@
+# Android Support Phase 2 — UVC Video Capture Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Live ShadowCast video on Android — MainActivity obtains USB permission and hands the fd to Rust, which streams UVC (MJPEG/YUY2) via vendored libusb+libuvc into the existing render pipeline.
+
+**Architecture:** libusb + libuvc are vendored as git submodules and compiled by `shadowcast-android/build.rs` (`cc`), together with a small hand-written C shim (`sc_uvc_shim.c`) that exposes the ~10 entry points Rust needs as opaque-pointer functions — Rust never declares a C struct layout, eliminating drift risk (deviation from the SDD's "size-checked structs" approach; strictly safer). The real `UvcSource` replaces the Phase-1 stub, modeled on `avfoundation.rs`'s callback→bounded-channel→drain-to-latest pattern, decoding MJPEG/YUYV with the existing `format.rs` helpers. `MainActivity.java` grows the USB permission flow.
+
+**Tech Stack:** libusb (latest stable tag), libuvc (master, has `uvc_wrap`), cc crate, JNI (exports already exist), zune-jpeg (existing).
+
+**Spec:** `docs/superpowers/specs/2026-07-09-android-support-design.md` (Phase 2 section + Implementation notes)
+
+## Global Constraints
+
+- Desktop builds byte-for-byte unaffected: root `Cargo.lock` unchanged; `cargo build --release && cargo test && cargo clippy -- -D warnings && cargo fmt --check` green (known env-dependent baseline failure `config::tests::load_missing_file_returns_default` acceptable, nothing else).
+- ShadowCast USB IDs — support BOTH: ShadowCast 2 = vendor `0x345F` (13407) / product `0x2013` (8211); ShadowCast 3 = vendor `0x32ED` (13037) / product `0x3701` (14081). The Java side is the single gatekeeper (scan table + `device_filter.xml`); Rust accepts any registered attachment.
+- The fd comes from Java's `UsbDeviceConnection` and is owned by Java: Rust/libusb must never close it (`libusb_wrap_sys_device` semantics guarantee `libusb_close` leaves it open).
+- Android usbfs enumeration is blocked: `libusb_set_option(NULL, LIBUSB_OPTION_NO_DEVICE_DISCOVERY)` must be set before `uvc_init`.
+- cargo-ndk 4.x: platform flag is uppercase `-P 29`. Build command: `cargo ndk -t arm64-v8a -P 29 -o android/app/src/main/jniLibs build --release --manifest-path shadowcast-android/Cargo.toml` (add `-t x86_64` for the debug/emulator ABI).
+- MJPEG is decoded in Rust (zune-jpeg): libuvc is built WITHOUT jpeg (`frame-mjpeg.c` excluded, `LIBUVC_HAS_JPEG` undefined).
+- Environment: ANDROID_HOME=/home/keith/Android/Sdk, NDK 27.1.12297006; test device = user's Galaxy Z Fold SM-F966B (Android 16) with a ShadowCast 3, usually on Wi-Fi ADB.
+- Every task ends with a commit on `feat/android-support`; commit messages end with `Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>`.
+- Android-only code cannot be unit-tested on this host (no android test runner) — correctness gates are compilation, symbol checks, and the Task 4 on-device pass.
+
+---
+
+### Task 1: Vendor libusb/libuvc + C shim + native build
+
+**Files:**
+- Create: `shadowcast-android/vendor/libusb` (git submodule → https://github.com/libusb/libusb.git, checkout latest stable tag, e.g. `v1.0.29`; record the tag)
+- Create: `shadowcast-android/vendor/libuvc` (git submodule → https://github.com/libuvc/libuvc.git, pin current master SHA; must contain `uvc_wrap` in `src/init.c` or `src/device.c` — verify with grep; record the SHA)
+- Create: `shadowcast-android/vendor/shim/sc_uvc_shim.c`
+- Create: `shadowcast-android/vendor/shim/include/libuvc/libuvc_config.h`
+- Create: `shadowcast-android/build.rs`
+- Modify: `shadowcast-android/Cargo.toml` (add `[build-dependencies] cc = "1"`)
+
+**Interfaces:**
+- Consumes: nothing from earlier tasks (JNI exports and cdylib crate already exist).
+- Produces: the cdylib statically links `sc_open`, `sc_close`, `sc_strerror`, `sc_enum_formats`, `sc_start_stream`, `sc_stop_stream`, `sc_frame_data`, `sc_frame_bytes`, `sc_frame_width`, `sc_frame_height`, `sc_frame_is_mjpeg` — consumed by Task 2's `uvc_ffi.rs`. C signatures below are the contract.
+
+- [ ] **Step 1: Add the submodules**
+
+```bash
+cd /home/keith/Projects/Rust/shadowcast-player
+git submodule add https://github.com/libusb/libusb.git shadowcast-android/vendor/libusb
+git -C shadowcast-android/vendor/libusb checkout $(git -C shadowcast-android/vendor/libusb describe --tags --abbrev=0)
+git submodule add https://github.com/libuvc/libuvc.git shadowcast-android/vendor/libuvc
+grep -rn "uvc_wrap" shadowcast-android/vendor/libuvc/src/ | head -3   # MUST match; else BLOCKED
+ls shadowcast-android/vendor/libusb/android/config.h                   # MUST exist (android build config)
+```
+
+- [ ] **Step 2: Create `shadowcast-android/vendor/shim/include/libuvc/libuvc_config.h`**
+
+(libuvc's headers `#include <libuvc/libuvc_config.h>`, normally generated by CMake — we hand-write it. `LIBUVC_HAS_JPEG` stays undefined on purpose.)
+
+```c
+/* Hand-written substitute for the CMake-generated libuvc_config.h.
+ * LIBUVC_HAS_JPEG is intentionally undefined: MJPEG is decoded on the
+ * Rust side (zune-jpeg), so libuvc is built without libjpeg. */
+#ifndef LIBUVC_CONFIG_H
+#define LIBUVC_CONFIG_H
+
+#define LIBUVC_VERSION_MAJOR 0
+#define LIBUVC_VERSION_MINOR 0
+#define LIBUVC_VERSION_PATCH 7
+#define LIBUVC_VERSION_STR "0.0.7"
+#define LIBUVC_VERSION_INT ((0 << 16) | (0 << 8) | 7)
+#define LIBUVC_VERSION_GTE(major, minor, patch) \
+    (LIBUVC_VERSION_INT >= (((major) << 16) | ((minor) << 8) | (patch)))
+
+#endif
+```
+
+- [ ] **Step 3: Create `shadowcast-android/vendor/shim/sc_uvc_shim.c`**
+
+This is the whole Rust↔libuvc contract: opaque pointers only, no struct layouts cross the FFI boundary.
+
+```c
+/* Thin C shim between Rust and libuvc.
+ *
+ * Rust treats uvc_context_t / uvc_device_handle_t / uvc_frame_t as opaque
+ * pointers; every field access and by-value struct (uvc_stream_ctrl_t) is
+ * handled here, compiled against the vendored headers in the same build —
+ * so there is no Rust-side struct layout to drift out of sync. */
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <libusb.h>
+#include "libuvc/libuvc.h"
+
+/* Open a UVC device over a file descriptor obtained from Android's
+ * UsbDeviceConnection. The fd stays owned by the Java side: libusb's
+ * wrap_sys_device contract is that libusb_close never closes it.
+ * Returns 0 on success, a negative uvc_error_t otherwise. */
+int sc_open(int fd, uvc_context_t **out_ctx, uvc_device_handle_t **out_devh) {
+    *out_ctx = NULL;
+    *out_devh = NULL;
+    /* Android blocks usbfs enumeration; must be set before the context is
+     * created (NULL ctx = default option for subsequently created contexts). */
+    libusb_set_option(NULL, LIBUSB_OPTION_NO_DEVICE_DISCOVERY);
+    uvc_error_t res = uvc_init(out_ctx, NULL);
+    if (res < 0)
+        return (int)res;
+    res = uvc_wrap(fd, *out_ctx, out_devh);
+    if (res < 0) {
+        uvc_exit(*out_ctx);
+        *out_ctx = NULL;
+        return (int)res;
+    }
+    return 0;
+}
+
+void sc_close(uvc_context_t *ctx, uvc_device_handle_t *devh) {
+    if (devh)
+        uvc_close(devh);
+    if (ctx)
+        uvc_exit(ctx);
+}
+
+const char *sc_strerror(int err) {
+    return uvc_strerror((uvc_error_t)err);
+}
+
+/* Enumerate supported formats. Only MJPEG and uncompressed-YUY2 are
+ * reported (matching what the Rust pipeline can decode). fps derives from
+ * the 100ns UVC frame interval. */
+typedef void (*sc_format_cb)(void *user, int is_mjpeg, uint32_t width,
+                             uint32_t height, uint32_t fps);
+
+void sc_enum_formats(uvc_device_handle_t *devh, sc_format_cb cb, void *user) {
+    const uvc_format_desc_t *fmt = uvc_get_format_descs(devh);
+    for (; fmt; fmt = fmt->next) {
+        int is_mjpeg;
+        if (fmt->bDescriptorSubtype == UVC_VS_FORMAT_MJPEG) {
+            is_mjpeg = 1;
+        } else if (fmt->bDescriptorSubtype == UVC_VS_FORMAT_UNCOMPRESSED &&
+                   memcmp(fmt->fourccFormat, "YUY2", 4) == 0) {
+            is_mjpeg = 0;
+        } else {
+            continue;
+        }
+        for (const uvc_frame_desc_t *fr = fmt->frame_descs; fr; fr = fr->next) {
+            if (fr->intervals) {
+                for (const uint32_t *iv = fr->intervals; *iv; ++iv)
+                    cb(user, is_mjpeg, fr->wWidth, fr->wHeight,
+                       10000000u / *iv);
+            } else if (fr->dwDefaultFrameInterval) {
+                cb(user, is_mjpeg, fr->wWidth, fr->wHeight,
+                   10000000u / fr->dwDefaultFrameInterval);
+            }
+        }
+    }
+}
+
+/* Negotiate (probe/commit) and start streaming. The stream ctrl block is a
+ * stack local: uvc_start_streaming copies it into the stream handle. */
+int sc_start_stream(uvc_device_handle_t *devh, int is_mjpeg, int width,
+                    int height, int fps, uvc_frame_callback_t *cb,
+                    void *user) {
+    uvc_stream_ctrl_t ctrl;
+    enum uvc_frame_format ff =
+        is_mjpeg ? UVC_FRAME_FORMAT_MJPEG : UVC_FRAME_FORMAT_YUYV;
+    uvc_error_t res =
+        uvc_get_stream_ctrl_format_size(devh, &ctrl, ff, width, height, fps);
+    if (res < 0)
+        return (int)res;
+    res = uvc_start_streaming(devh, &ctrl, cb, user, 0);
+    return (int)res;
+}
+
+void sc_stop_stream(uvc_device_handle_t *devh) {
+    uvc_stop_streaming(devh);
+}
+
+/* Frame accessors (uvc_frame_t stays opaque to Rust). */
+const uint8_t *sc_frame_data(const uvc_frame_t *f) {
+    return (const uint8_t *)f->data;
+}
+size_t sc_frame_bytes(const uvc_frame_t *f) { return f->data_bytes; }
+uint32_t sc_frame_width(const uvc_frame_t *f) { return f->width; }
+uint32_t sc_frame_height(const uvc_frame_t *f) { return f->height; }
+int sc_frame_is_mjpeg(const uvc_frame_t *f) {
+    return f->frame_format == UVC_FRAME_FORMAT_MJPEG;
+}
+```
+
+(If the pinned libuvc revision's `uvc_frame_callback_t` is declared as a function type — `typedef void(uvc_frame_callback_t)(...)` — the parameter is `uvc_frame_callback_t *cb` as written; if it's already a pointer typedef, drop the `*`. Check `libuvc.h` and match it.)
+
+- [ ] **Step 4: Create `shadowcast-android/build.rs`**
+
+Link order matters for single-pass linkers: uvc (+shim) is compiled/emitted FIRST, libusb second, so libusb resolves uvc's undefined symbols.
+
+```rust
+use std::path::PathBuf;
+
+fn main() {
+    // Native UVC stack is Android-only; desktop builds of this crate's
+    // dependents never run this (and this crate itself is Android-only).
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {
+        return;
+    }
+
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let libusb = root.join("vendor/libusb");
+    let libuvc = root.join("vendor/libuvc");
+    let shim = root.join("vendor/shim");
+
+    // libuvc (no jpeg: frame-mjpeg.c excluded, LIBUVC_HAS_JPEG undefined in
+    // the hand-written libuvc_config.h) + the sc_ shim. Emitted before
+    // libusb so the linker resolves uvc→usb symbols left to right.
+    let uvc_sources = [
+        "src/ctrl.c",
+        "src/ctrl-gen.c",
+        "src/device.c",
+        "src/diag.c",
+        "src/frame.c",
+        "src/init.c",
+        "src/misc.c",
+        "src/stream.c",
+    ];
+    let mut uvc = cc::Build::new();
+    for s in uvc_sources {
+        uvc.file(libuvc.join(s));
+    }
+    uvc.file(shim.join("sc_uvc_shim.c"))
+        .include(shim.join("include")) // hand-written libuvc/libuvc_config.h
+        .include(libuvc.join("include"))
+        .include(libusb.join("libusb"))
+        .flag_if_supported("-Wno-unused-parameter")
+        .flag_if_supported("-Wno-unused-variable")
+        .flag_if_supported("-Wno-sign-compare")
+        .compile("uvc");
+
+    // libusb, using its shipped Android config header.
+    let usb_sources = [
+        "core.c",
+        "descriptor.c",
+        "hotplug.c",
+        "io.c",
+        "strerror.c",
+        "sync.c",
+        "os/linux_usbfs.c",
+        "os/linux_netlink.c",
+        "os/events_posix.c",
+        "os/threads_posix.c",
+    ];
+    let mut usb = cc::Build::new();
+    for s in usb_sources {
+        usb.file(libusb.join("libusb").join(s));
+    }
+    usb.include(libusb.join("libusb"))
+        .include(libusb.join("android")) // config.h
+        .define("HAVE_CONFIG_H", None)
+        .flag_if_supported("-Wno-unused-parameter")
+        .compile("usb-1.0");
+
+    // libusb's Android config routes logging through __android_log_print.
+    println!("cargo:rustc-link-lib=log");
+
+    println!("cargo:rerun-if-changed=vendor/shim");
+}
+```
+
+(If a vendored source file fails to compile, adapt minimally — e.g. a missing `#define` in the include path, an extra `-Wno-*` flag, or a source file added/renamed upstream — and record every adaptation in the report. If libusb's `android/config.h` doesn't exist at the pinned tag, generate one per `libusb/android/README` and vendor it under `vendor/shim/` instead. Do not patch submodule contents.)
+
+- [ ] **Step 5: Add the build-dependency to `shadowcast-android/Cargo.toml`**
+
+```toml
+[build-dependencies]
+cc = "1"
+```
+
+- [ ] **Step 6: Build and check symbols**
+
+```bash
+cargo ndk -t arm64-v8a -P 29 -o android/app/src/main/jniLibs build --release --manifest-path shadowcast-android/Cargo.toml
+NM=$ANDROID_HOME/ndk/27.1.12297006/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm
+$NM android/app/src/main/jniLibs/arm64-v8a/libshadowcast_android.so | grep -E " t (sc_open|sc_start_stream|uvc_wrap|libusb_wrap_sys_device)" 
+```
+
+Expected: build succeeds; all four symbols present (lowercase `t` = local/static text symbols — they're statically linked, not exported). Note: nothing in Rust references `sc_*` yet, so the linker may GC them from the final .so — if grep finds nothing, verify against the intermediate archive instead: `$NM $(find target/aarch64-linux-android/release/build -name "libuvc.a") | grep sc_open`. Either location proves compilation worked; Task 2 wires the references that keep them in the .so.
+
+- [ ] **Step 7: Desktop unaffected check**
+
+Run: `cargo build --release 2>&1 | tail -2 && git diff --exit-code Cargo.lock && echo LOCK-OK`
+Expected: build OK, `LOCK-OK` (the root workspace never touches shadowcast-android).
+
+- [ ] **Step 8: Commit**
+
+```bash
+git add .gitmodules shadowcast-android/vendor shadowcast-android/build.rs shadowcast-android/Cargo.toml
+git commit -m "feat(android): vendor libusb/libuvc with C shim, build via cc"
+```
+
+---
+
+### Task 2: uvc_ffi + real UvcSource
+
+**Files:**
+- Create: `src/capture/video/uvc_ffi.rs`
+- Rewrite: `src/capture/video/android.rs` (replace the Phase-1 stub entirely)
+- Modify: `src/capture/video/mod.rs` (register `uvc_ffi` module)
+- Modify: `src/capture/device.rs` (drop the Rust-side VID/PID filter — Java is the gatekeeper)
+- Modify: `src/capture/android_usb.rs` (remove now-unused ID consts; add mutex poison recovery)
+
+**Interfaces:**
+- Consumes: the `sc_*` C functions from Task 1 (exact signatures in `uvc_ffi.rs` below); `crate::capture::format::{mjpeg_to_rgb, yuyv_to_rgb, CaptureFormat, Frame, FramePixelFormat, PixelFormat}`; `crate::stats::FrameStats` (`inc_captured`, `inc_dropped_at_capture`, `add_dropped_at_render`); `VideoSource` trait.
+- Produces: fully functional `PlatformVideoSource` (`UvcSource`) on Android — `new("fd:N", stats)` wraps the fd; the app's existing reconnect loop does the rest. No app.rs changes needed.
+
+- [ ] **Step 1: Create `src/capture/video/uvc_ffi.rs`**
+
+```rust
+//! FFI declarations for the C shim (`shadowcast-android/vendor/shim/
+//! sc_uvc_shim.c`). All libuvc types are opaque here — field access happens
+//! in C, compiled against the vendored headers, so no struct layout can
+//! drift between the two languages. The symbols are statically linked into
+//! the `shadowcast-android` cdylib by its build.rs.
+
+use std::ffi::{c_char, c_int, c_void, CStr};
+
+#[repr(C)]
+pub struct UvcContext {
+    _opaque: [u8; 0],
+}
+#[repr(C)]
+pub struct UvcDeviceHandle {
+    _opaque: [u8; 0],
+}
+#[repr(C)]
+pub struct UvcFrame {
+    _opaque: [u8; 0],
+}
+
+pub type ScFormatCb =
+    unsafe extern "C" fn(user: *mut c_void, is_mjpeg: c_int, width: u32, height: u32, fps: u32);
+pub type ScFrameCb = unsafe extern "C" fn(frame: *mut UvcFrame, user: *mut c_void);
+
+extern "C" {
+    pub fn sc_open(
+        fd: c_int,
+        out_ctx: *mut *mut UvcContext,
+        out_devh: *mut *mut UvcDeviceHandle,
+    ) -> c_int;
+    pub fn sc_close(ctx: *mut UvcContext, devh: *mut UvcDeviceHandle);
+    pub fn sc_strerror(err: c_int) -> *const c_char;
+    pub fn sc_enum_formats(devh: *mut UvcDeviceHandle, cb: ScFormatCb, user: *mut c_void);
+    pub fn sc_start_stream(
+        devh: *mut UvcDeviceHandle,
+        is_mjpeg: c_int,
+        width: c_int,
+        height: c_int,
+        fps: c_int,
+        cb: ScFrameCb,
+        user: *mut c_void,
+    ) -> c_int;
+    pub fn sc_stop_stream(devh: *mut UvcDeviceHandle);
+    pub fn sc_frame_data(f: *const UvcFrame) -> *const u8;
+    pub fn sc_frame_bytes(f: *const UvcFrame) -> usize;
+    pub fn sc_frame_width(f: *const UvcFrame) -> u32;
+    pub fn sc_frame_height(f: *const UvcFrame) -> u32;
+    pub fn sc_frame_is_mjpeg(f: *const UvcFrame) -> c_int;
+}
+
+/// Human-readable message for a negative uvc_error_t.
+pub fn strerror(err: c_int) -> String {
+    unsafe { CStr::from_ptr(sc_strerror(err)) }
+        .to_string_lossy()
+        .into_owned()
+}
+```
+
+- [ ] **Step 2: Register the module in `src/capture/video/mod.rs`**
+
+Change the android block to:
+
+```rust
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
+mod uvc_ffi;
+#[cfg(target_os = "android")]
+pub use android::UvcSource as PlatformVideoSource;
+```
+
+- [ ] **Step 3: Rewrite `src/capture/video/android.rs`**
+
+Replace the whole file. Structure mirrors `avfoundation.rs` (callback thread → `bounded(3)` channel → drain-to-latest), with decode moved to the consumer side so the libuvc callback stays cheap.
+
+```rust
+use std::ffi::{c_int, c_void};
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{bail, Context, Result};
+use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError, TrySendError};
+
+use super::uvc_ffi as ffi;
+use super::VideoSource;
+use crate::capture::format::{
+    mjpeg_to_rgb, yuyv_to_rgb, CaptureFormat, Frame, FramePixelFormat, PixelFormat,
+};
+use crate::stats::FrameStats;
+
+/// Raw payload sent from the libuvc callback thread to the render thread.
+/// Decode happens on the consumer side so the USB callback stays cheap and
+/// the drain-to-latest logic drops stale frames *before* paying for decode.
+struct RawFrame {
+    data: Vec<u8>,
+    width: u32,
+    height: u32,
+    is_mjpeg: bool,
+    timestamp: Instant,
+}
+
+/// State shared with the libuvc callback. Boxed with a stable address for
+/// the lifetime of a streaming session (created in `start`, freed in `stop`
+/// after `uvc_stop_streaming` has joined the callback thread).
+struct CallbackCtx {
+    sender: Sender<RawFrame>,
+    stats: Arc<FrameStats>,
+}
+
+/// UVC capture over a Java-owned USB file descriptor (libusb `wrap_sys_device`
+/// via libuvc's `uvc_wrap`, reached through the C shim in
+/// `shadowcast-android/vendor/shim/sc_uvc_shim.c`).
+pub struct UvcSource {
+    ctx: *mut ffi::UvcContext,
+    devh: *mut ffi::UvcDeviceHandle,
+    frame_tx: Sender<RawFrame>,
+    frame_rx: Receiver<RawFrame>,
+    cb_ctx: Option<Box<CallbackCtx>>,
+    streaming: bool,
+    current_format: Option<CaptureFormat>,
+    stats: Arc<FrameStats>,
+}
+
+// The winit thread owns UvcSource; libuvc's internal stream/event threads
+// only touch the context through libuvc's own locking. The raw pointers are
+// not shared Rust-side.
+unsafe impl Send for UvcSource {}
+
+/// libuvc frame callback: copy the payload out and hand it to the channel.
+/// Runs on libuvc's stream thread — must not panic (extern "C").
+unsafe extern "C" fn frame_trampoline(frame: *mut ffi::UvcFrame, user: *mut c_void) {
+    if frame.is_null() || user.is_null() {
+        return;
+    }
+    let cb = &*(user as *const CallbackCtx);
+    let data = ffi::sc_frame_data(frame);
+    let len = ffi::sc_frame_bytes(frame);
+    if data.is_null() || len == 0 {
+        return;
+    }
+    let buf = std::slice::from_raw_parts(data, len).to_vec();
+    cb.stats.inc_captured();
+    match cb.sender.try_send(RawFrame {
+        data: buf,
+        width: ffi::sc_frame_width(frame),
+        height: ffi::sc_frame_height(frame),
+        is_mjpeg: ffi::sc_frame_is_mjpeg(frame) != 0,
+        timestamp: Instant::now(),
+    }) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+            cb.stats.inc_dropped_at_capture();
+        }
+    }
+}
+
+/// Format-enumeration callback: append into the Vec behind `user`.
+unsafe extern "C" fn format_trampoline(
+    user: *mut c_void,
+    is_mjpeg: c_int,
+    width: u32,
+    height: u32,
+    fps: u32,
+) {
+    let out = &mut *(user as *mut Vec<CaptureFormat>);
+    out.push(CaptureFormat {
+        width,
+        height,
+        fps,
+        pixel_format: if is_mjpeg != 0 {
+            PixelFormat::Mjpeg
+        } else {
+            PixelFormat::Yuyv
+        },
+    });
+}
+
+impl UvcSource {
+    /// Opens a UVC device over an Android USB fd. `device_path` is the
+    /// `"fd:N"` string produced by `device::find_shadowcast` from the
+    /// JNI-fed registry. The fd is owned by Java's `UsbDeviceConnection`;
+    /// neither libusb nor this code ever closes it.
+    pub fn new(device_path: &str, stats: Arc<FrameStats>) -> Result<Self> {
+        let fd: i32 = device_path
+            .strip_prefix("fd:")
+            .and_then(|s| s.parse().ok())
+            .with_context(|| {
+                format!(
+                    "Invalid Android device path '{}', expected 'fd:N'",
+                    device_path
+                )
+            })?;
+
+        let mut ctx = std::ptr::null_mut();
+        let mut devh = std::ptr::null_mut();
+        let res = unsafe { ffi::sc_open(fd, &mut ctx, &mut devh) };
+        if res < 0 {
+            bail!(
+                "Failed to open UVC device over fd {}: {}",
+                fd,
+                ffi::strerror(res)
+            );
+        }
+
+        // Depth 3 mirrors the other channel-based backend (avfoundation):
+        // one frame of tolerance for render stalls without latency pile-up.
+        let (frame_tx, frame_rx) = bounded(3);
+
+        Ok(Self {
+            ctx,
+            devh,
+            frame_tx,
+            frame_rx,
+            cb_ctx: None,
+            streaming: false,
+            current_format: None,
+            stats,
+        })
+    }
+}
+
+impl VideoSource for UvcSource {
+    fn supported_formats(&self) -> Vec<CaptureFormat> {
+        let mut formats: Vec<CaptureFormat> = Vec::new();
+        unsafe {
+            ffi::sc_enum_formats(
+                self.devh,
+                format_trampoline,
+                &mut formats as *mut Vec<CaptureFormat> as *mut c_void,
+            );
+        }
+        // Sort by resolution (highest first), then fps (highest first),
+        // per the trait contract; dedup identical entries.
+        formats.sort_by(|a, b| {
+            let res_a = a.width * a.height;
+            let res_b = b.width * b.height;
+            res_b.cmp(&res_a).then(b.fps.cmp(&a.fps))
+        });
+        formats.dedup();
+        formats
+    }
+
+    fn set_format(&mut self, format: &CaptureFormat) -> Result<()> {
+        // Probe/commit happens in start(); callers follow the
+        // stop → set_format → start sequence (see app::handle_format_change).
+        self.current_format = Some(format.clone());
+        Ok(())
+    }
+
+    fn start(&mut self) -> Result<()> {
+        if self.streaming {
+            return Ok(());
+        }
+        let fmt = self
+            .current_format
+            .clone()
+            .context("No format selected before start")?;
+
+        let cb_ctx = Box::new(CallbackCtx {
+            sender: self.frame_tx.clone(),
+            stats: self.stats.clone(),
+        });
+        let user = &*cb_ctx as *const CallbackCtx as *mut c_void;
+
+        let is_mjpeg = matches!(fmt.pixel_format, PixelFormat::Mjpeg);
+        let res = unsafe {
+            ffi::sc_start_stream(
+                self.devh,
+                is_mjpeg as c_int,
+                fmt.width as c_int,
+                fmt.height as c_int,
+                fmt.fps as c_int,
+                frame_trampoline,
+                user,
+            )
+        };
+        if res < 0 {
+            bail!(
+                "Failed to start UVC stream {}x{}@{}: {}",
+                fmt.width,
+                fmt.height,
+                fmt.fps,
+                ffi::strerror(res)
+            );
+        }
+        // Keep the callback state alive for the duration of the stream.
+        self.cb_ctx = Some(cb_ctx);
+        self.streaming = true;
+        log::info!(
+            "UVC stream started: {}x{}@{} {:?}",
+            fmt.width,
+            fmt.height,
+            fmt.fps,
+            fmt.pixel_format
+        );
+        Ok(())
+    }
+
+    fn try_next_frame(&mut self) -> Result<Option<Frame>> {
+        // Drain to the newest queued frame; decode only that one.
+        let mut latest: Option<RawFrame> = None;
+        let mut dropped = 0u64;
+        loop {
+            match self.frame_rx.try_recv() {
+                Ok(raw) => {
+                    if latest.is_some() {
+                        dropped += 1;
+                    }
+                    latest = Some(raw);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => bail!("Video capture channel closed"),
+            }
+        }
+        if dropped > 0 {
+            self.stats.add_dropped_at_render(dropped);
+        }
+        let Some(raw) = latest else {
+            return Ok(None);
+        };
+
+        let (rgb, width, height) = if raw.is_mjpeg {
+            mjpeg_to_rgb(&raw.data).context("MJPEG decode failed")?
+        } else {
+            let expected = (raw.width as usize) * (raw.height as usize) * 2;
+            if raw.data.len() < expected {
+                bail!(
+                    "Short YUYV frame: {} bytes < expected {}",
+                    raw.data.len(),
+                    expected
+                );
+            }
+            (
+                yuyv_to_rgb(&raw.data, raw.width, raw.height),
+                raw.width,
+                raw.height,
+            )
+        };
+
+        Ok(Some(Frame {
+            width,
+            height,
+            data: Arc::new(rgb),
+            pixel_format: FramePixelFormat::Rgb8,
+            timestamp: raw.timestamp,
+        }))
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        if self.streaming {
+            // Joins libuvc's stream thread; no callback runs after this
+            // returns, so freeing cb_ctx afterwards is safe.
+            unsafe { ffi::sc_stop_stream(self.devh) };
+            self.streaming = false;
+        }
+        self.cb_ctx = None;
+        Ok(())
+    }
+}
+
+impl Drop for UvcSource {
+    fn drop(&mut self) {
+        let _ = self.stop();
+        // Releases interfaces and the libusb handle. The wrapped fd itself
+        // stays open — it belongs to Java's UsbDeviceConnection.
+        unsafe { ffi::sc_close(self.ctx, self.devh) };
+    }
+}
+```
+
+- [ ] **Step 4: Relax the Rust-side device filter in `src/capture/device.rs`**
+
+Replace `find_shadowcast_android` with (the Java side only registers devices matching its ID table, so any attachment is ours; this removes the Rust copy of the ID list that would otherwise drift):
+
+```rust
+#[cfg(target_os = "android")]
+fn find_shadowcast_android() -> Option<CaptureDevice> {
+    use crate::capture::android_usb;
+    // MainActivity is the gatekeeper: it only opens devices matching the
+    // ShadowCast USB ID table (see device_filter.xml), so any registered
+    // attachment is a ShadowCast.
+    android_usb::current().map(|a| CaptureDevice {
+        name: "ShadowCast".to_string(),
+        video_path: format!("fd:{}", a.fd),
+        // Unused on Android: audio uses the system default input, which
+        // Android routes to an attached USB Audio Class device.
+        audio_matches: Vec::new(),
+    })
+}
+```
+
+- [ ] **Step 5: Update `src/capture/android_usb.rs`**
+
+Remove the `SHADOWCAST_VID`/`SHADOWCAST_PID` consts (the ID table now lives only in Java — grep the crate to confirm nothing else references them). Add poison recovery now that JNI threads feed the mutex: replace all three `.lock().unwrap()` with
+
+```rust
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+```
+
+and update the module doc comment's registry description accordingly (a poisoned lock here would otherwise permanently wedge attach/detach for the process).
+
+- [ ] **Step 6: Verify — android build + desktop suite**
+
+```bash
+cargo ndk -t arm64-v8a -P 29 -o android/app/src/main/jniLibs build --release --manifest-path shadowcast-android/Cargo.toml
+NM=$ANDROID_HOME/ndk/27.1.12297006/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm
+$NM android/app/src/main/jniLibs/arm64-v8a/libshadowcast_android.so | grep -cE "sc_open|sc_start_stream"   # now referenced from Rust — must be ≥2
+cargo build --release && cargo test && cargo clippy -- -D warnings && cargo fmt --check
+git diff --exit-code Cargo.lock && echo LOCK-OK
+```
+
+Expected: android build links (this is the step that catches FFI signature mismatches); symbols retained in the .so; desktop all green (known baseline test failure only); LOCK-OK.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add src/capture/video/uvc_ffi.rs src/capture/video/android.rs src/capture/video/mod.rs src/capture/device.rs src/capture/android_usb.rs
+git commit -m "feat(android): real UVC capture source over libuvc via C shim"
+```
+
+---
+
+### Task 3: MainActivity USB permission flow + manifest
+
+**Files:**
+- Rewrite: `android/app/src/main/java/io/github/shadowcast/player/MainActivity.java`
+- Modify: `android/app/src/main/AndroidManifest.xml`
+- Create: `android/app/src/main/res/xml/device_filter.xml`
+
+**Interfaces:**
+- Consumes: JNI exports `nativeUsbAttached(int fd, int vid, int pid)` / `nativeUsbDetached()` (already exported by `shadowcast-android/src/lib.rs` under exactly these names for class `io.github.shadowcast.player.MainActivity`).
+- Produces: fd handoff into the Rust registry; USB-attach intent launches the app with permission pre-granted.
+
+- [ ] **Step 1: Create `android/app/src/main/res/xml/device_filter.xml`**
+
+Values are DECIMAL (Android requirement):
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Genki ShadowCast 2 (0x345F / 0x2013) -->
+    <usb-device vendor-id="13407" product-id="8211" />
+    <!-- Genki ShadowCast 3 (0x32ED / 0x3701) -->
+    <usb-device vendor-id="13037" product-id="14081" />
+</resources>
+```
+
+- [ ] **Step 2: Add the USB intent filter to `android/app/src/main/AndroidManifest.xml`**
+
+Inside the `<activity>` element, after the existing LAUNCHER `</intent-filter>`, add:
+
+```xml
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/device_filter" />
+```
+
+- [ ] **Step 3: Rewrite `MainActivity.java`**
+
+```java
+package io.github.shadowcast.player;
+
+import android.Manifest;
+import android.app.NativeActivity;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbDeviceConnection;
+import android.hardware.usb.UsbManager;
+import android.os.Bundle;
+import android.util.Log;
+
+/**
+ * Thin shim over NativeActivity: obtains USB permission for the ShadowCast,
+ * opens the device, and hands the file descriptor to Rust via JNI. The
+ * UsbDeviceConnection (and therefore the fd) is owned HERE — Rust and libusb
+ * never close it; it is closed only after nativeUsbDetached() on detach or
+ * activity destruction.
+ */
+public class MainActivity extends NativeActivity {
+    private static final String TAG = "shadowcast";
+    private static final String ACTION_USB_PERMISSION =
+            "io.github.shadowcast.player.USB_PERMISSION";
+
+    // Known ShadowCast USB IDs: {vendorId, productId}.
+    // Keep in sync with res/xml/device_filter.xml.
+    private static final int[][] SHADOWCAST_IDS = {
+            {0x345F, 0x2013}, // ShadowCast 2
+            {0x32ED, 0x3701}, // ShadowCast 3
+    };
+
+    static {
+        // NativeActivity dlopens the lib for android_main; load it here too
+        // so JNI can resolve this class's native methods deterministically.
+        System.loadLibrary("shadowcast_android");
+    }
+
+    private UsbManager usbManager;
+    private UsbDeviceConnection connection;
+    private UsbDevice openDevice;
+    private BroadcastReceiver usbReceiver;
+
+    private static native void nativeUsbAttached(int fd, int vid, int pid);
+    private static native void nativeUsbDetached();
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+
+        usbReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                String action = intent.getAction();
+                UsbDevice device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+                if (ACTION_USB_PERMISSION.equals(action)) {
+                    if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                            && device != null) {
+                        openShadowcast(device);
+                    } else {
+                        Log.w(TAG, "USB permission denied");
+                    }
+                } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
+                    if (device != null && openDevice != null
+                            && device.getDeviceId() == openDevice.getDeviceId()) {
+                        closeShadowcast();
+                    }
+                } else if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
+                    if (device != null && isShadowcast(device)) {
+                        requestOrOpen(device);
+                    }
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(ACTION_USB_PERMISSION);
+        filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+        filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+        // NOT_EXPORTED is required for the custom action on API 34+; system
+        // broadcasts (ATTACHED/DETACHED) are exempt and still delivered.
+        registerReceiver(usbReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+
+        // Audio passthrough records from the USB capture card's mic route;
+        // request up front so the audio phase works without a re-launch.
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, 1);
+        }
+
+        handleIntentOrScan(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        // singleTask: USB_DEVICE_ATTACHED launches land here when the
+        // activity already exists.
+        handleIntentOrScan(intent);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (connection == null) {
+            scanForShadowcast();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        closeShadowcast();
+        if (usbReceiver != null) {
+            unregisterReceiver(usbReceiver);
+            usbReceiver = null;
+        }
+        super.onDestroy();
+    }
+
+    private void handleIntentOrScan(Intent intent) {
+        UsbDevice device = intent != null
+                ? (UsbDevice) intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                : null;
+        if (device != null && isShadowcast(device)) {
+            // Launched via USB_DEVICE_ATTACHED: permission is implicitly
+            // granted for this device.
+            openShadowcast(device);
+        } else {
+            scanForShadowcast();
+        }
+    }
+
+    private void scanForShadowcast() {
+        for (UsbDevice device : usbManager.getDeviceList().values()) {
+            if (isShadowcast(device)) {
+                requestOrOpen(device);
+                return;
+            }
+        }
+    }
+
+    private void requestOrOpen(UsbDevice device) {
+        if (usbManager.hasPermission(device)) {
+            openShadowcast(device);
+        } else {
+            PendingIntent pi = PendingIntent.getBroadcast(
+                    this,
+                    0,
+                    new Intent(ACTION_USB_PERMISSION).setPackage(getPackageName()),
+                    PendingIntent.FLAG_MUTABLE);
+            usbManager.requestPermission(device, pi);
+        }
+    }
+
+    private boolean isShadowcast(UsbDevice device) {
+        for (int[] id : SHADOWCAST_IDS) {
+            if (device.getVendorId() == id[0] && device.getProductId() == id[1]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void openShadowcast(UsbDevice device) {
+        if (connection != null) {
+            return; // already connected
+        }
+        UsbDeviceConnection conn = usbManager.openDevice(device);
+        if (conn == null) {
+            Log.e(TAG, "openDevice failed for " + device.getDeviceName());
+            return;
+        }
+        connection = conn;
+        openDevice = device;
+        Log.i(TAG, "ShadowCast opened: vid=0x" + Integer.toHexString(device.getVendorId())
+                + " pid=0x" + Integer.toHexString(device.getProductId())
+                + " fd=" + conn.getFileDescriptor());
+        nativeUsbAttached(conn.getFileDescriptor(), device.getVendorId(),
+                device.getProductId());
+    }
+
+    private void closeShadowcast() {
+        if (connection == null) {
+            return;
+        }
+        // Clear the Rust registry first; the in-flight UvcSource notices the
+        // dead transfers and the app's disconnect/reconnect logic tears it
+        // down. Only then is the fd actually closed.
+        nativeUsbDetached();
+        connection.close();
+        connection = null;
+        openDevice = null;
+        Log.i(TAG, "ShadowCast closed");
+    }
+}
+```
+
+- [ ] **Step 4: Build the APK**
+
+Run: `cd android && ./gradlew assembleDebug && cd ..`
+Expected: BUILD SUCCESSFUL.
+
+Run: `$ANDROID_HOME/build-tools/36.0.0/aapt dump xmltree android/app/build/outputs/apk/debug/app-debug.apk AndroidManifest.xml | grep -A2 -i "usb"`
+Expected: the `USB_DEVICE_ATTACHED` action and the `device_filter` resource reference both present.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add android/app/src/main/java/io/github/shadowcast/player/MainActivity.java android/app/src/main/AndroidManifest.xml android/app/src/main/res/xml/device_filter.xml
+git commit -m "feat(android): USB permission flow and fd handoff in MainActivity"
+```
+
+---
+
+### Task 4: On-device end-to-end verification (ShadowCast 3 + Galaxy Z Fold)
+
+**Files:** none expected (fixes only if checks fail)
+
+The ShadowCast 3 must be plugged into the phone's USB-C port with an HDMI source feeding it. Coordinate with the user if it isn't. Wi-Fi ADB stays usable while the USB port is occupied by the capture card — this is why the phone is connected via `adb connect`, not USB.
+
+- [ ] **Step 1: Install and launch (device attached before launch)**
+
+```bash
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+adb logcat -c && adb shell am start -n io.github.shadowcast.player/.MainActivity
+sleep 6 && adb logcat -d -s shadowcast RustStdoutStderr AndroidRuntime | tail -40
+```
+
+Expected: "ShadowCast opened: vid=0x32ed pid=0x3701 fd=N" from Java, "USB device attached: fd=N ..." from Rust, "UVC stream started: 1920x1080@60 Mjpeg" (or the best format the SC3 offers), no FATAL. First run shows the system USB-permission dialog — the user must tap Allow (coordinate; the "always open when connected" checkbox is worth ticking).
+
+- [ ] **Step 2: Visual confirmation**
+
+Screencap (note foldable quirk: use `adb shell screencap -p /data/local/tmp/s.png && adb pull /data/local/tmp/s.png <scratchpad>/phase2-live.png` — `exec-out` corrupts output on this device) and READ the image: live video visible (whatever HDMI source is attached), not the "Source disconnected" overlay.
+
+- [ ] **Step 3: Toolbar formats + stats**
+
+Tap screen center, screencap, READ: format dropdown shows a real resolution list (not "—"). Then `adb logcat -d -s shadowcast | grep -i "frame stats"` after ~10s: captured/s should be ≈ the negotiated fps (55–60 for 1080p60), dropped ≈ 0.
+
+- [ ] **Step 4: Detach / re-attach mid-stream**
+
+Ask the user to unplug the ShadowCast, wait 5s, replug (or skip if not feasible — mark ⚠ deferred). Expected: logcat shows "ShadowCast closed" + Rust "USB device detached"; UI returns to "Source disconnected" within ~3s, NO crash; on replug the attach intent or reconnect poll re-opens it and video resumes.
+
+- [ ] **Step 5: Lifecycle while streaming**
+
+Home → 2s → relaunch: expect "Suspended: releasing window..." then video resumes after resume (reconnect loop re-wraps the same fd — this validates re-`uvc_wrap` on a live fd). Rotate (settings put system user_rotation 1, then restore): still rendering.
+
+- [ ] **Step 6: Keep-awake + screenshot**
+
+While streaming: `adb shell dumpsys window | grep -i keep` → KEEP_SCREEN_ON present (source connected!). Tap 📸 in the toolbar, then `adb shell ls /sdcard/Android/data/io.github.shadowcast.player/files/Pictures/shadowcast-player/` → a screenshot-*.png exists; pull and READ it (real video content).
+
+- [ ] **Step 7: Bonus observation (Phase 3 preview)**
+
+Note in the report whether game audio plays through the phone speaker (RECORD_AUDIO was granted + Android may auto-route the SC3's UAC mic). Either outcome is fine — it's Phase 3's problem — but record the logcat audio lines.
+
+- [ ] **Step 8: Report + fixes**
+
+Document every check (command, expected, observed, PASS/FAIL, screenshot paths). Fix small obvious issues in this task (commit per fix, `fix(android): ...` + trailer); report DONE_WITH_CONCERNS or BLOCKED with evidence for anything structural. Restore any device settings changed.
+
+---
+
+## Done criteria (Phase 2)
+
+1. Live ShadowCast 3 video renders on the Fold at the negotiated format, with working format switching, detach/re-attach recovery, suspend/resume, screenshots of real frames, and KEEP_SCREEN_ON active while streaming.
+2. Desktop untouched: full desktop suite green, `Cargo.lock` unchanged.
+3. Submodules pinned (tag/SHA recorded); `git submodule status` clean.
+
+**Phase 5 note (for later):** CI checkout needs `submodules: true` from now on.
+
+**Next plans:** Phase 3 (audio validation), Phase 4 (polish: icon, MediaStore, back-button UX), Phase 5 (CI + signed APK + README).
