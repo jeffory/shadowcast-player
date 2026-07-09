@@ -14,6 +14,7 @@ import android.hardware.usb.UsbManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
+import android.view.WindowManager;
 
 /**
  * Thin shim over NativeActivity: obtains USB permission for the ShadowCast,
@@ -48,6 +49,22 @@ public class MainActivity extends NativeActivity {
 
     private static native void nativeUsbAttached(int fd, int vid, int pid);
     private static native void nativeUsbDetached();
+
+    /**
+     * Called from Rust over JNI (any thread). AndroidApp::set_window_flags
+     * deadlocks against the winit event loop's RwLock, so Rust toggles
+     * KEEP_SCREEN_ON here instead; posting to the UI thread keeps the caller
+     * non-blocking.
+     */
+    void setKeepScreenOn(final boolean on) {
+        runOnUiThread(() -> {
+            if (on) {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } else {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+        });
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
