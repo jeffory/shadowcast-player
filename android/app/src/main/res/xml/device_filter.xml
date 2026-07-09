@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Genki ShadowCast 2 (0x345F / 0x2013) -->
+    <usb-device vendor-id="13407" product-id="8211" />
+    <!-- Genki ShadowCast 3 (0x32ED / 0x3701) -->
+    <usb-device vendor-id="13037" product-id="14081" />
+</resources>
