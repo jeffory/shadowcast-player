@@ -64,5 +64,8 @@ fn main() {
     // libusb's Android config routes logging through __android_log_print.
     println!("cargo:rustc-link-lib=log");
 
-    println!("cargo:rerun-if-changed=vendor/shim");
+    // Covers the shim AND both submodules — emitting any rerun-if-changed
+    // disables Cargo's default whole-package watching, so a submodule bump
+    // must be watched explicitly or it silently relinks stale archives.
+    println!("cargo:rerun-if-changed=vendor");
 }
