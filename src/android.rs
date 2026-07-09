@@ -57,7 +57,8 @@ pub fn set_keep_screen_on(on: bool) {
         let vm = unsafe { jni::JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM) }?;
         let mut env = vm.attach_current_thread()?;
         // Non-owning view of android-activity's global ref; never deleted here.
-        let activity = unsafe { jni::objects::JObject::from_raw(activity_ptr as jni::sys::jobject) };
+        let activity =
+            unsafe { jni::objects::JObject::from_raw(activity_ptr as jni::sys::jobject) };
         env.call_method(
             &activity,
             "setKeepScreenOn",
