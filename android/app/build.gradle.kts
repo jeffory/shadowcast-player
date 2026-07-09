@@ -23,6 +23,13 @@ android {
             // Release signing is wired up in the CI/release phase; local
             // release builds fall back to the debug key.
         }
+        debug {
+            ndk {
+                // Add x86_64 on top of the default arm64-v8a so debug builds
+                // install on the standard Android Studio emulator image.
+                abiFilters += listOf("x86_64")
+            }
+        }
     }
 
     compileOptions {
@@ -38,6 +45,7 @@ val cargoBuild = tasks.register<Exec>("cargoBuild") {
     commandLine(
         "cargo", "ndk",
         "-t", "arm64-v8a",
+        "-t", "x86_64",
         "-P", "29",
         "-o", file("src/main/jniLibs").absolutePath,
         "build", "--release",
