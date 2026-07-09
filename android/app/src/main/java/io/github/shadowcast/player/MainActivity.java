@@ -11,6 +11,7 @@ import android.content.pm.PackageManager;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
 import android.hardware.usb.UsbManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 
@@ -43,6 +44,7 @@ public class MainActivity extends NativeActivity {
     private UsbDeviceConnection connection;
     private UsbDevice openDevice;
     private BroadcastReceiver usbReceiver;
+    private boolean permissionRequestPending;
 
     private static native void nativeUsbAttached(int fd, int vid, int pid);
     private static native void nativeUsbDetached();
@@ -58,6 +60,9 @@ public class MainActivity extends NativeActivity {
                 String action = intent.getAction();
                 UsbDevice device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
                 if (ACTION_USB_PERMISSION.equals(action)) {
+                    // Clear on both grant and deny so a denied user gets
+                    // re-prompted on the next resume/replug.
+                    permissionRequestPending = false;
                     if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
                             && device != null) {
                         openShadowcast(device);
@@ -80,9 +85,14 @@ public class MainActivity extends NativeActivity {
         filter.addAction(ACTION_USB_PERMISSION);
         filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
         filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
-        // NOT_EXPORTED is required for the custom action on API 34+; system
-        // broadcasts (ATTACHED/DETACHED) are exempt and still delivered.
-        registerReceiver(usbReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        // RECEIVER_NOT_EXPORTED is required for the custom action on API 33+;
+        // the flags overload exists since API 26 but pre-33 frameworks ignore
+        // the bit, so branch explicitly rather than rely on that leniency.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(usbReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(usbReceiver, filter);
+        }
 
         // Audio passthrough records from the USB capture card's mic route;
         // request up front so the audio phase works without a re-launch.
@@ -145,7 +155,8 @@ public class MainActivity extends NativeActivity {
     private void requestOrOpen(UsbDevice device) {
         if (usbManager.hasPermission(device)) {
             openShadowcast(device);
-        } else {
+        } else if (!permissionRequestPending) {
+            permissionRequestPending = true;
             PendingIntent pi = PendingIntent.getBroadcast(
                     this,
                     0,
