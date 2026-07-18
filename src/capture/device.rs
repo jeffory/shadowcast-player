@@ -29,6 +29,9 @@ pub fn find_shadowcast() -> Option<CaptureDevice> {
 
     #[cfg(target_os = "windows")]
     return find_shadowcast_windows();
+
+    #[cfg(target_os = "android")]
+    return find_shadowcast_android();
 }
 
 /// Enumerates all available video capture devices.
@@ -41,6 +44,9 @@ pub fn enumerate_devices() -> Vec<CaptureDevice> {
 
     #[cfg(target_os = "windows")]
     return enumerate_devices_windows();
+
+    #[cfg(target_os = "android")]
+    return enumerate_devices_android();
 }
 
 // --- Linux implementation ---
@@ -391,4 +397,26 @@ fn enumerate_devices_windows() -> Vec<CaptureDevice> {
     }
 
     devices
+}
+
+// --- Android implementation ---
+
+#[cfg(target_os = "android")]
+fn find_shadowcast_android() -> Option<CaptureDevice> {
+    use crate::capture::android_usb;
+    // MainActivity is the gatekeeper: it only opens devices matching the
+    // ShadowCast USB ID table (see device_filter.xml), so any registered
+    // attachment is a ShadowCast.
+    android_usb::current().map(|a| CaptureDevice {
+        name: "ShadowCast".to_string(),
+        video_path: format!("fd:{}", a.fd),
+        // Unused on Android: audio uses the system default input, which
+        // Android routes to an attached USB Audio Class device.
+        audio_matches: Vec::new(),
+    })
+}
+
+#[cfg(target_os = "android")]
+fn enumerate_devices_android() -> Vec<CaptureDevice> {
+    find_shadowcast_android().into_iter().collect()
 }

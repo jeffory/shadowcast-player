@@ -173,46 +173,54 @@ impl AudioSource for CpalAudioSource {
         // Device names vary by platform (ALSA card names on Linux, CoreAudio/WASAPI
         // device names on macOS/Windows), so we try each candidate as a
         // case-insensitive substring match, first match wins.
-        let input_devices: Vec<_> = host
+        #[cfg(not(target_os = "android"))]
+        let input_devices: Vec<cpal::Device> = host
             .input_devices()
             .context("Failed to enumerate input devices")?
             .collect();
-
+        #[cfg(not(target_os = "android"))]
         for d in &input_devices {
             log::debug!("Audio input device: '{}'", d.name().unwrap_or_default());
         }
-
-        let match_names: Vec<String> = self.device_names.iter().map(|s| s.to_lowercase()).collect();
-
-        // Collect all matching devices, then pick the best one.
-        // Prefer direct ALSA devices (hw:, front:) over plugin devices
-        // (sysdefault:, default) for lower latency.
-        let mut matched: Vec<_> = match_names
-            .iter()
-            .flat_map(|pattern| {
-                input_devices.iter().filter(move |d| {
-                    let name = d.name().unwrap_or_default().to_lowercase();
-                    name.contains(pattern)
+        #[cfg(not(target_os = "android"))]
+        let matched: Vec<&cpal::Device> = {
+            // Collect all matching devices, then pick the best one.
+            // Prefer direct ALSA devices (hw:, front:) over plugin devices
+            // (sysdefault:, default) for lower latency.
+            let match_names: Vec<String> =
+                self.device_names.iter().map(|s| s.to_lowercase()).collect();
+            let mut matched: Vec<_> = match_names
+                .iter()
+                .flat_map(|pattern| {
+                    input_devices.iter().filter(move |d| {
+                        let name = d.name().unwrap_or_default().to_lowercase();
+                        name.contains(pattern)
+                    })
                 })
-            })
-            .collect();
+                .collect();
+            // Sort: prefer front: > hw: > plughw: > sysdefault: > others
+            matched.sort_by_key(|d| {
+                let name = d.name().unwrap_or_default().to_lowercase();
+                if name.starts_with("front:") {
+                    0
+                } else if name.starts_with("hw:") {
+                    1
+                } else if name.starts_with("plughw:") {
+                    2
+                } else if name.starts_with("sysdefault:") {
+                    3
+                } else {
+                    4
+                }
+            });
+            matched.dedup_by(|a, b| a.name().unwrap_or_default() == b.name().unwrap_or_default());
+            matched
+        };
 
-        // Sort: prefer front: > hw: > plughw: > sysdefault: > others
-        matched.sort_by_key(|d| {
-            let name = d.name().unwrap_or_default().to_lowercase();
-            if name.starts_with("front:") {
-                0
-            } else if name.starts_with("hw:") {
-                1
-            } else if name.starts_with("plughw:") {
-                2
-            } else if name.starts_with("sysdefault:") {
-                3
-            } else {
-                4
-            }
-        });
-        matched.dedup_by(|a, b| a.name().unwrap_or_default() == b.name().unwrap_or_default());
+        #[cfg(target_os = "android")]
+        let matched_owned: Vec<cpal::Device> = host.default_input_device().into_iter().collect();
+        #[cfg(target_os = "android")]
+        let matched: Vec<&cpal::Device> = matched_owned.iter().collect();
 
         let input_device = matched.first().context(format!(
             "No input device found matching any of: {:?}",

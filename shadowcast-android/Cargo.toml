@@ -1,0 +1,32 @@
+[package]
+name = "shadowcast-android"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone workspace: intentionally NOT a member of the root workspace, so
+# desktop `cargo build --workspace` never touches this crate and its
+# Android-only dependencies never participate in desktop feature unification.
+# Build with cargo-ndk, e.g.:
+#   cargo ndk -t arm64-v8a -P 29 -o android/app/src/main/jniLibs \
+#       build --release --manifest-path shadowcast-android/Cargo.toml
+# Debug/emulator builds additionally need the x86_64 target:
+#   rustup target add x86_64-linux-android
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+shadowcast-player = { path = "..", default-features = false }
+# cpal's Android backend (oboe) is C++; link libc++_shared and let cargo-ndk
+# copy libc++_shared.so into jniLibs, otherwise dlopen fails at runtime with
+# "cannot locate symbol __cxa_pure_virtual".
+cpal = { version = "0.15", features = ["oboe-shared-stdcxx"] }
+winit = { version = "0.30", features = ["android-native-activity"] }
+jni = "0.21"
+log = "0.4"
+android_logger = "0.14"
+
+[build-dependencies]
+cc = "1"

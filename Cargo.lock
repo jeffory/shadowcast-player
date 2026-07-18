@@ -3576,6 +3576,7 @@ dependencies = [
  "env_logger",
  "ffmpeg-next",
  "image",
+ "jni 0.21.1",
  "keepawake",
  "log",
  "objc2 0.6.4",

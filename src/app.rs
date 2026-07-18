@@ -13,12 +13,15 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use shadowcast_core::{AppCommand as PluginCommand, AppEvent, Frame as PluginFrame};
 
-use crate::capture::audio::{AudioSampleReceiver, AudioSource, CpalAudioSource};
+#[cfg(not(target_os = "android"))]
+use crate::capture::audio::AudioSampleReceiver;
+use crate::capture::audio::{AudioSource, CpalAudioSource};
 use crate::capture::device;
 use crate::capture::format::{CaptureFormat, FramePixelFormat};
 use crate::capture::video::{PlatformVideoSource, VideoSource};
 use crate::config::AppConfig;
 use crate::plugin::PluginHost;
+#[cfg(not(target_os = "android"))]
 use crate::record::encoder::{Encoder, EncoderConfig, FfmpegEncoder};
 use crate::record::screenshot::take_screenshot;
 use crate::render::display::DisplayRenderer;
@@ -59,6 +62,7 @@ pub struct App {
     egui_ctx: egui::Context,
     video_source: Option<PlatformVideoSource>,
     audio_source: Option<CpalAudioSource>,
+    #[cfg(not(target_os = "android"))]
     encoder: Option<FfmpegEncoder>,
     video_frame_tx: Option<Sender<Arc<Vec<u8>>>>,
     toolbar: Toolbar,
@@ -81,6 +85,10 @@ pub struct App {
     config: AppConfig,
     plugin_host: Option<PluginHost>,
     quit_requested: bool,
+    /// One-time session init (device discovery, plugins) has run. Graphics
+    /// init runs on every `resumed` (Android recreates the window each time),
+    /// session init must not.
+    session_initialized: bool,
     stats: Arc<FrameStats>,
     stats_ticker: StatsTicker,
     last_stats_snapshot: Option<StatsSnapshot>,
@@ -88,11 +96,17 @@ pub struct App {
     /// Sleep/display-sleep inhibitor, held while a source is streaming
     /// (playback) or a recording is in progress. `None` when idle; dropping
     /// the guard releases the inhibitor. See [`App::update_wake_lock`].
+    #[cfg(not(target_os = "android"))]
     wake_lock: Option<keepawake::KeepAwake>,
     /// Set when acquiring `wake_lock` failed for the current awake episode, so
     /// we don't retry (and re-log) every frame. Cleared when the machine is
     /// allowed to sleep again, letting the next episode try afresh.
+    #[cfg(not(target_os = "android"))]
     wake_lock_failed: bool,
+    /// Android: whether KEEP_SCREEN_ON is currently set (the analogue of
+    /// holding `wake_lock` on desktop).
+    #[cfg(target_os = "android")]
+    wake_lock_active: bool,
 }
 
 impl Drop for App {
@@ -122,6 +136,7 @@ impl App {
             egui_ctx: egui::Context::default(),
             video_source: None,
             audio_source: None,
+            #[cfg(not(target_os = "android"))]
             encoder: None,
             video_frame_tx: None,
             toolbar: Toolbar::new(),
@@ -142,12 +157,17 @@ impl App {
             config: AppConfig::load(),
             plugin_host: None,
             quit_requested: false,
+            session_initialized: false,
             stats: Arc::new(FrameStats::default()),
             stats_ticker: StatsTicker::new(),
             last_stats_snapshot: None,
             stats_enabled: false,
+            #[cfg(not(target_os = "android"))]
             wake_lock: None,
+            #[cfg(not(target_os = "android"))]
             wake_lock_failed: false,
+            #[cfg(target_os = "android")]
+            wake_lock_active: false,
         }
     }
 
@@ -156,6 +176,7 @@ impl App {
     /// running, and releases it once the machine may sleep again. Called once
     /// per frame; acquisition/release only happen on state transitions, so the
     /// steady-state cost is a couple of boolean checks.
+    #[cfg(not(target_os = "android"))]
     fn update_wake_lock(&mut self) {
         let want = should_inhibit_sleep(self.source_connected, self.toolbar.is_recording);
         if want {
@@ -189,6 +210,20 @@ impl App {
         }
     }
 
+    /// Android analogue of the keepawake inhibitor: toggles the
+    /// KEEP_SCREEN_ON window flag on playback/recording state transitions.
+    /// Same per-frame reconciliation contract as the desktop version.
+    #[cfg(target_os = "android")]
+    fn update_wake_lock(&mut self) {
+        let want = should_inhibit_sleep(self.source_connected, self.toolbar.is_recording);
+        if want != self.wake_lock_active {
+            crate::android::set_keep_screen_on(want);
+            self.wake_lock_active = want;
+            log::debug!("KEEP_SCREEN_ON {}", if want { "set" } else { "cleared" });
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn start_recording(&mut self) {
         let (tx, rx) = crossbeam_channel::bounded::<Arc<Vec<u8>>>(4);
         self.video_frame_tx = Some(tx);
@@ -242,6 +277,7 @@ impl App {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn stop_recording(&mut self) {
         if let Some(audio) = &self.audio_source {
             audio.set_recording(false);
@@ -264,6 +300,17 @@ impl App {
 
         log::info!("Recording stopped");
     }
+
+    /// Recording is not supported on Android (no FFmpeg in the build). The
+    /// record button is hidden (`Toolbar::recording_enabled`), so this only
+    /// fires if a plugin issues StartRecording.
+    #[cfg(target_os = "android")]
+    fn start_recording(&mut self) {
+        log::warn!("Recording is not supported on Android");
+    }
+
+    #[cfg(target_os = "android")]
+    fn stop_recording(&mut self) {}
 
     fn handle_format_change(&mut self) {
         let Some(video) = &mut self.video_source else {
@@ -419,11 +466,12 @@ impl App {
             }
         }
     }
-}
 
-impl ApplicationHandler for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        // Create window
+    /// Creates the window, wgpu renderer, and egui state. Runs on every
+    /// `resumed` — on Android the OS destroys and recreates the native window
+    /// across background/foreground transitions. Returns false on fatal error
+    /// (event loop exit already requested).
+    fn init_graphics(&mut self, event_loop: &ActiveEventLoop) -> bool {
         let attrs = Window::default_attributes()
             .with_title("shadowcast-player")
             .with_inner_size(LogicalSize::new(1920u32, 1080u32))
@@ -434,21 +482,25 @@ impl ApplicationHandler for App {
             Err(e) => {
                 log::error!("Failed to create window: {}", e);
                 event_loop.exit();
-                return;
+                return false;
             }
         };
 
-        // Create DisplayRenderer
         let renderer = match pollster::block_on(DisplayRenderer::new(window.clone())) {
             Ok(r) => r,
             Err(e) => {
                 log::error!("Failed to create renderer: {}", e);
                 event_loop.exit();
-                return;
+                return false;
             }
         };
 
-        // Create egui state and renderer
+        // Recreate the egui context together with the egui renderer: texture
+        // deltas are incremental per-context, so a fresh renderer paired with
+        // a context that already drained its font-atlas delta would never
+        // receive it (Android recreates the renderer on every resume).
+        self.egui_ctx = egui::Context::default();
+
         let egui_state = egui_winit::State::new(
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -463,7 +515,17 @@ impl ApplicationHandler for App {
 
         self.egui_state = Some(egui_state);
         self.egui_renderer = Some(egui_renderer);
+        self.renderer = Some(renderer);
+        window.set_visible(true);
+        window.request_redraw();
+        self.window = Some(window);
+        true
+    }
 
+    /// One-time app session setup: device discovery, video/audio capture,
+    /// plugin host, initial events. Reconnection after this is handled by the
+    /// per-frame `try_reconnect` polling.
+    fn init_session(&mut self) {
         // Discover the ShadowCast device
         let capture_device = device::find_shadowcast();
 
@@ -547,11 +609,39 @@ impl ApplicationHandler for App {
                 });
             }
         }
+    }
+}
 
-        // Store renderer and window, make visible
-        self.renderer = Some(renderer);
-        window.set_visible(true);
-        self.window = Some(window);
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.init_graphics(event_loop) {
+            return;
+        }
+        if !self.session_initialized {
+            self.init_session();
+            self.session_initialized = true;
+        }
+    }
+
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        // Android only (winit never calls this on desktop): the ANativeWindow
+        // is about to be destroyed. Drop GPU/egui resources before the window,
+        // mirroring the ordering in `Drop for App`. Also stop capture — the
+        // USB device may vanish while backgrounded, and streaming into a dead
+        // surface wastes battery.
+        log::info!("Suspended: releasing window, GPU resources, and capture");
+        self.egui_renderer = None;
+        self.egui_state = None;
+        self.renderer = None;
+        self.window = None;
+        if let Some(video) = &mut self.video_source {
+            let _ = video.stop();
+        }
+        self.video_source = None;
+        self.audio_source = None;
+        self.source_connected = false;
+        self.audio_connected = false;
+        self.last_frame_data = None;
     }
 
     fn window_event(
@@ -663,7 +753,20 @@ impl ApplicationHandler for App {
                 }
             }
 
+            WindowEvent::Touch(_) => {
+                // Reveal the toolbar on tap; egui-winit synthesizes pointer
+                // events from touches for widget interaction.
+                self.toolbar.on_mouse_move();
+            }
+
             WindowEvent::RedrawRequested => {
+                // Between suspended() and the next resumed() there is no
+                // window/surface; a stale RedrawRequested must not touch
+                // capture or GPU state.
+                if self.window.is_none() || self.renderer.is_none() {
+                    return;
+                }
+
                 let frame_start = Instant::now();
 
                 // 1. Get next video frame, or try to reconnect

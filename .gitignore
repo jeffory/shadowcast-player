@@ -3,3 +3,10 @@
 .claude/
 .idea/
 .worktrees/
+shadowcast-android/target/
+shadowcast-android/Cargo.lock
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/jniLibs/

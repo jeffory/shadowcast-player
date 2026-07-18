@@ -14,7 +14,6 @@ egui = "0.31"
 egui-wgpu = "0.31"
 egui-winit = "0.31"
 zune-jpeg = "0.5"
-ffmpeg-next = { version = "8", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"] }
 image = "0.25"
 directories = "6"
 chrono = "0.4"
@@ -28,11 +27,21 @@ log = "0.4"
 shadowcast-core = { path = "shadowcast-core" }
 shadowcast-plugin-logger = { path = "plugins/example-logger", optional = true }
 toml = "0.8"
-keepawake = "0.6.0"
 
 [features]
 default = ["example-logger"]
 example-logger = ["dep:shadowcast-plugin-logger"]
+
+# Desktop-only: recording (FFmpeg) and the sleep inhibitor. Android has no
+# recording (see docs/superpowers/specs/2026-07-09-android-support-design.md)
+# and uses KEEP_SCREEN_ON window flags instead of keepawake.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+ffmpeg-next = { version = "8", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"] }
+keepawake = "0.6.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30", features = ["android-native-activity"] }
+jni = "0.21"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 v4l = "0.14"

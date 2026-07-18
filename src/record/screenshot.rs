@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use chrono::Local;
+#[cfg(not(target_os = "android"))]
 use directories::UserDirs;
 use image::{ImageBuffer, Rgb};
 use std::path::PathBuf;
@@ -8,6 +9,9 @@ use crate::capture::format::FramePixelFormat;
 
 /// Generate the output path for a screenshot.
 pub fn screenshot_path() -> PathBuf {
+    #[cfg(target_os = "android")]
+    let base = crate::android::pictures_dir();
+    #[cfg(not(target_os = "android"))]
     let base = UserDirs::new()
         .and_then(|d| d.picture_dir().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));

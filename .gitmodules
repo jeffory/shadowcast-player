@@ -1,0 +1,6 @@
+[submodule "shadowcast-android/vendor/libusb"]
+	path = shadowcast-android/vendor/libusb
+	url = https://github.com/libusb/libusb.git
+[submodule "shadowcast-android/vendor/libuvc"]
+	path = shadowcast-android/vendor/libuvc
+	url = https://github.com/libuvc/libuvc.git

@@ -62,9 +62,16 @@ impl AppConfig {
     }
 
     fn config_path() -> PathBuf {
-        directories::ProjectDirs::from("", "", "shadowcast-player")
-            .map(|d| d.config_dir().join("shadowcast.toml"))
-            .unwrap_or_else(|| PathBuf::from("shadowcast.toml"))
+        #[cfg(target_os = "android")]
+        {
+            crate::android::config_path()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            directories::ProjectDirs::from("", "", "shadowcast-player")
+                .map(|d| d.config_dir().join("shadowcast.toml"))
+                .unwrap_or_else(|| PathBuf::from("shadowcast.toml"))
+        }
     }
 }
 

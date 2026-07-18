@@ -7,6 +7,9 @@ pub struct Toolbar {
     pub volume: f32,
     pub selected_format_index: usize,
     pub is_recording: bool,
+    /// Whether the record button/timer are shown. False on Android, where
+    /// recording is unsupported (no FFmpeg in the build).
+    pub recording_enabled: bool,
     pub recording_start: Option<Instant>,
     last_mouse_over: Option<Instant>,
     auto_hide_delay: Duration,
@@ -32,6 +35,7 @@ impl Toolbar {
             volume: 1.0,
             selected_format_index: 0,
             is_recording: false,
+            recording_enabled: cfg!(not(target_os = "android")),
             recording_start: None,
             last_mouse_over: None,
             auto_hide_delay: Duration::from_secs(3),
@@ -156,18 +160,20 @@ impl Toolbar {
 
                                 ui.separator();
 
-                                // Record button
-                                if self.is_recording {
-                                    let rec_button = egui::Button::new("⏹ Stop")
-                                        .fill(egui::Color32::from_rgb(180, 30, 30));
-                                    if ui.add(rec_button).clicked() {
-                                        self.toggle_recording();
-                                    }
-                                } else {
-                                    let rec_button = egui::Button::new("⏺ Rec")
-                                        .fill(egui::Color32::from_rgb(80, 80, 80));
-                                    if ui.add(rec_button).clicked() {
-                                        self.toggle_recording();
+                                if self.recording_enabled {
+                                    // Record button
+                                    if self.is_recording {
+                                        let rec_button = egui::Button::new("⏹ Stop")
+                                            .fill(egui::Color32::from_rgb(180, 30, 30));
+                                        if ui.add(rec_button).clicked() {
+                                            self.toggle_recording();
+                                        }
+                                    } else {
+                                        let rec_button = egui::Button::new("⏺ Rec")
+                                            .fill(egui::Color32::from_rgb(80, 80, 80));
+                                        if ui.add(rec_button).clicked() {
+                                            self.toggle_recording();
+                                        }
                                     }
                                 }
 
@@ -177,7 +183,7 @@ impl Toolbar {
                                 }
 
                                 // Recording timer
-                                if self.is_recording {
+                                if self.recording_enabled && self.is_recording {
                                     let elapsed = self.recording_elapsed();
                                     let total_secs = elapsed.as_secs();
                                     let h = total_secs / 3600;
