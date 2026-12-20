@@ -131,6 +131,8 @@ pub trait AudioSampleReceiver {
 /// plays it through the default output device for live monitoring, and optionally
 /// sends samples to an encoder channel when recording is enabled.
 pub struct CpalAudioSource {
+    // Android uses the default AAudio input, so the names go unread there.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     device_names: Vec<String>,
     volume: Arc<AtomicU32>,
     recording: Arc<AtomicBool>,
