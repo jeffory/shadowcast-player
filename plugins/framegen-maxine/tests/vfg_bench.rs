@@ -33,7 +33,7 @@ fn frame(w: u32, h: u32, x: u32) -> Vec<u8> {
 /// Horizontal centroid of near-white pixels.
 fn square_centre(f: &[u8], w: u32) -> f64 {
     let (mut sum, mut n) = (0f64, 0f64);
-    for (i, px) in f.chunks_exact(4).enumerate() {
+    for (i, px) in f.as_chunks::<4>().0.iter().enumerate() {
         if px[0] > 200 && px[1] > 200 && px[2] > 200 {
             sum += (i as u32 % w) as f64;
             n += 1.0;
