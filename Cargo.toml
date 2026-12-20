@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "shadowcast-core", "plugins/example-logger"]
+members = [".", "shadowcast-core", "plugins/example-logger", "plugins/framegen-maxine"]
 
 [package]
 name = "shadowcast-player"
@@ -26,11 +26,15 @@ env_logger = "0.11"
 log = "0.4"
 shadowcast-core = { path = "shadowcast-core" }
 shadowcast-plugin-logger = { path = "plugins/example-logger", optional = true }
+shadowcast-framegen-maxine = { path = "plugins/framegen-maxine", optional = true }
 toml = "0.8"
 
 [features]
-default = ["example-logger"]
+default = ["example-logger", "framegen-maxine"]
 example-logger = ["dep:shadowcast-plugin-logger"]
+# NVIDIA Maxine VFG frame generation. Loads the SDK at runtime, so building
+# with it needs nothing installed; it is Windows-only and a no-op elsewhere.
+framegen-maxine = ["dep:shadowcast-framegen-maxine"]
 
 # Desktop-only: recording (FFmpeg) and the sleep inhibitor. Android has no
 # recording (see docs/superpowers/specs/2026-07-09-android-support-design.md)

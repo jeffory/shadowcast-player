@@ -1,11 +1,11 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, SampleRate, Stream, StreamConfig, SupportedStreamConfig};
 use crossbeam_channel::{bounded, Receiver, Sender};
-use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 
 /// Convert an f32 sample in [-1.0, 1.0] to i16, clamping out-of-range values.
@@ -18,6 +18,49 @@ fn f32_to_i16(s: f32) -> i16 {
 #[inline]
 fn i16_to_f32(s: i16) -> f32 {
     s as f32 / -(i16::MIN as f32)
+}
+
+/// Live monitoring backlog: above `max`, skip ahead to `target`.
+const MONITOR_MAX_BACKLOG_MS: u32 = 30;
+const MONITOR_TARGET_BACKLOG_MS: u32 = 15;
+
+/// Caps how much audio may queue between the capture device and the speakers.
+///
+/// The two devices run on separate clocks. If the capture side is even
+/// slightly fast the ring buffer fills and stays full, so monitoring would
+/// play up to its whole capacity (~100 ms) late. The output callback asks
+/// this how many queued samples to drop so playback stays near `target`.
+#[derive(Debug, Clone, Copy)]
+struct BacklogLimit {
+    max: usize,
+    target: usize,
+    channels: usize,
+}
+
+impl BacklogLimit {
+    fn new(sample_rate: u32, channels: u16) -> Self {
+        let per_ms = sample_rate as usize * channels as usize / 1000;
+        Self {
+            max: per_ms * MONITOR_MAX_BACKLOG_MS as usize,
+            target: per_ms * MONITOR_TARGET_BACKLOG_MS as usize,
+            channels: channels.max(1) as usize,
+        }
+    }
+
+    /// Samples to discard given the current backlog and the latest input and
+    /// output callback sizes. Callback sizes widen the limits, so devices
+    /// that deliver or pull large chunks don't get audio trimmed on every
+    /// callback. The count is whole frames, keeping channels aligned.
+    fn excess(&self, occupied: usize, in_chunk: usize, out_chunk: usize) -> usize {
+        let chunks = in_chunk + out_chunk;
+        let max = self.max.max(2 * chunks);
+        if occupied <= max {
+            return 0;
+        }
+        let target = self.target.max(chunks);
+        let n = occupied - target;
+        n - n % self.channels
+    }
 }
 
 /// Sample formats we know how to convert to/from `i16`. Ordered by preference
@@ -261,6 +304,10 @@ impl AudioSource for CpalAudioSource {
         // Ring buffer for passing audio from input to output (~100ms at 48kHz stereo)
         let ring = HeapRb::<i16>::new(9600);
         let (mut producer, mut consumer) = ring.split();
+        // Samples per input callback, so the backlog cap below never trims
+        // audio that is merely waiting for its turn.
+        let in_chunk = Arc::new(AtomicUsize::new(0));
+        let backlog = BacklogLimit::new(input_config.sample_rate.0, input_config.channels);
 
         let err_fn = |err| log::error!("Audio input stream error: {}", err);
         let input_stream = match input_sample_format {
@@ -268,6 +315,7 @@ impl AudioSource for CpalAudioSource {
                 let volume = Arc::clone(&self.volume);
                 let recording = Arc::clone(&self.recording);
                 let sender = self.sender.clone();
+                let in_chunk = Arc::clone(&in_chunk);
                 input_device
                     .build_input_stream(
                         &input_config,
@@ -277,6 +325,7 @@ impl AudioSource for CpalAudioSource {
                             for &s in &scaled {
                                 let _ = producer.try_push(s);
                             }
+                            in_chunk.store(scaled.len(), Ordering::Relaxed);
                             if recording.load(Ordering::Relaxed) {
                                 let _ = sender.try_send(scaled);
                             }
@@ -290,6 +339,7 @@ impl AudioSource for CpalAudioSource {
                 let volume = Arc::clone(&self.volume);
                 let recording = Arc::clone(&self.recording);
                 let sender = self.sender.clone();
+                let in_chunk = Arc::clone(&in_chunk);
                 input_device
                     .build_input_stream(
                         &input_config,
@@ -306,6 +356,7 @@ impl AudioSource for CpalAudioSource {
                             for &s in &scaled {
                                 let _ = producer.try_push(s);
                             }
+                            in_chunk.store(scaled.len(), Ordering::Relaxed);
                             if recording.load(Ordering::Relaxed) {
                                 let _ = sender.try_send(scaled);
                             }
@@ -319,6 +370,7 @@ impl AudioSource for CpalAudioSource {
                 let volume = Arc::clone(&self.volume);
                 let recording = Arc::clone(&self.recording);
                 let sender = self.sender.clone();
+                let in_chunk = Arc::clone(&in_chunk);
                 input_device
                     .build_input_stream(
                         &input_config,
@@ -335,6 +387,7 @@ impl AudioSource for CpalAudioSource {
                             for &s in &scaled {
                                 let _ = producer.try_push(s);
                             }
+                            in_chunk.store(scaled.len(), Ordering::Relaxed);
                             if recording.load(Ordering::Relaxed) {
                                 let _ = sender.try_send(scaled);
                             }
@@ -378,11 +431,20 @@ impl AudioSource for CpalAudioSource {
         );
 
         let out_err_fn = |err| log::error!("Audio output stream error: {}", err);
+        let in_chunk = Arc::clone(&in_chunk);
         let output_stream = match output_sample_format {
             SampleFormat::I16 => output_device
                 .build_output_stream(
                     &output_config,
                     move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                        let excess = backlog.excess(
+                            consumer.occupied_len(),
+                            in_chunk.load(Ordering::Relaxed),
+                            data.len(),
+                        );
+                        if excess > 0 {
+                            consumer.skip(excess);
+                        }
                         for sample in data.iter_mut() {
                             *sample = consumer.try_pop().unwrap_or(0);
                         }
@@ -395,6 +457,14 @@ impl AudioSource for CpalAudioSource {
                 .build_output_stream(
                     &output_config,
                     move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                        let excess = backlog.excess(
+                            consumer.occupied_len(),
+                            in_chunk.load(Ordering::Relaxed),
+                            data.len(),
+                        );
+                        if excess > 0 {
+                            consumer.skip(excess);
+                        }
                         for sample in data.iter_mut() {
                             *sample = i16_to_f32(consumer.try_pop().unwrap_or(0));
                         }
@@ -407,6 +477,14 @@ impl AudioSource for CpalAudioSource {
                 .build_output_stream(
                     &output_config,
                     move |data: &mut [i8], _: &cpal::OutputCallbackInfo| {
+                        let excess = backlog.excess(
+                            consumer.occupied_len(),
+                            in_chunk.load(Ordering::Relaxed),
+                            data.len(),
+                        );
+                        if excess > 0 {
+                            consumer.skip(excess);
+                        }
                         for sample in data.iter_mut() {
                             *sample = (consumer.try_pop().unwrap_or(0) >> 8) as i8;
                         }
@@ -445,5 +523,33 @@ impl AudioSource for CpalAudioSource {
 impl AudioSampleReceiver for CpalAudioSource {
     fn audio_receiver(&self) -> Option<Receiver<Vec<i16>>> {
         Some(self.receiver.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BacklogLimit;
+
+    #[test]
+    fn backlog_limit_skips_to_target_in_whole_frames() {
+        // 48 kHz stereo: 96 samples per ms, max 30 ms, target 15 ms.
+        let limit = BacklogLimit::new(48_000, 2);
+        let (in_chunk, out_chunk) = (960, 960); // 10 ms WASAPI-style callbacks
+
+        assert_eq!(limit.excess(0, in_chunk, out_chunk), 0);
+        assert_eq!(limit.excess(96 * 30, in_chunk, out_chunk), 0);
+
+        // A full 100 ms ring drops back to 20 ms (the in + out chunks, which
+        // beat the 15 ms target here).
+        assert_eq!(limit.excess(9600, in_chunk, out_chunk), 9600 - 1920);
+        // Odd excess rounds down so left/right stay paired.
+        assert_eq!(limit.excess(9601, in_chunk, out_chunk) % 2, 0);
+    }
+
+    #[test]
+    fn backlog_limit_widens_for_large_callbacks() {
+        let limit = BacklogLimit::new(48_000, 2);
+        // 40 ms input chunks: 60 ms queued is normal, not a backlog.
+        assert_eq!(limit.excess(96 * 60, 96 * 40, 960), 0);
     }
 }

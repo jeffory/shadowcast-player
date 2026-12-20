@@ -20,12 +20,17 @@ use crate::capture::device;
 use crate::capture::format::{CaptureFormat, FramePixelFormat};
 use crate::capture::video::{PlatformVideoSource, VideoSource};
 use crate::config::AppConfig;
+use crate::framegen::{FrameGenConfig, FrameGenStage, FrameGenStats};
 use crate::plugin::PluginHost;
 #[cfg(not(target_os = "android"))]
 use crate::record::encoder::{Encoder, EncoderConfig, FfmpegEncoder};
 use crate::record::screenshot::take_screenshot;
+use crate::render::adjust::PictureAdjust;
+use crate::render::backend::GpuBackend;
 use crate::render::display::DisplayRenderer;
+use crate::render::filter::FilterConfig;
 use crate::render::overlay::Toolbar;
+use crate::settings::{DisplaySettings, SettingsSaver};
 
 /// Number of consecutive frame errors before considering the source disconnected.
 const DISCONNECT_THRESHOLD: u32 = 30;
@@ -98,6 +103,15 @@ pub struct App {
     stats_ticker: StatsTicker,
     last_stats_snapshot: Option<StatsSnapshot>,
     stats_enabled: bool,
+    /// Running frame-generation stage, when enabled from the toolbar/config.
+    framegen: Option<FrameGenStage>,
+    framegen_config: FrameGenConfig,
+    filter_config: FilterConfig,
+    /// Saves toolbar display settings (filter, picture) between runs.
+    settings_saver: SettingsSaver,
+    /// The video source feeds `framegen` directly via a frame tap, so the
+    /// render loop must not forward frames to it as well.
+    framegen_tapped: bool,
     /// Sleep/display-sleep inhibitor, held while a source is streaming
     /// (playback) or a recording is in progress. `None` when idle; dropping
     /// the guard releases the inhibitor. See [`App::update_wake_lock`].
@@ -133,6 +147,31 @@ impl Default for App {
 
 impl App {
     pub fn new() -> Self {
+        let config = AppConfig::load();
+        let framegen_config = FrameGenConfig::from_table(config.framegen.as_ref());
+        let filter_config = FilterConfig::from_table(config.display.as_ref());
+        let mut toolbar = Toolbar::new();
+        if let Some(kind) = filter_config.initial {
+            toolbar.filter = kind;
+        }
+        toolbar.adjust = PictureAdjust::from_table(config.adjust.as_ref());
+        toolbar.backend = GpuBackend::from_table(config.display.as_ref()).unwrap_or_default();
+        // Settings saved from the toolbar last time win over the config.
+        let settings_path = DisplaySettings::default_path();
+        let saved = DisplaySettings::load(&settings_path);
+        if let Some(s) = saved {
+            toolbar.filter = s.filter;
+            toolbar.adjust = s.adjust;
+            if let Some(b) = s.backend {
+                toolbar.backend = b;
+            }
+        }
+        let settings_saver = SettingsSaver::new(settings_path, saved);
+        if framegen_config.enabled {
+            // Started on the first redraw via the toolbar's change flag.
+            toolbar.framegen_multiplier = framegen_config.multiplier;
+            toolbar.framegen_changed = true;
+        }
         Self {
             window: None,
             renderer: None,
@@ -144,7 +183,7 @@ impl App {
             #[cfg(not(target_os = "android"))]
             encoder: None,
             video_frame_tx: None,
-            toolbar: Toolbar::new(),
+            toolbar,
             formats: Vec::new(),
             modifiers: ModifiersState::empty(),
             last_frame_data: None,
@@ -160,7 +199,7 @@ impl App {
             last_audio_retry: None,
             audio_retry_failures: 0,
             audio_names: Vec::new(),
-            config: AppConfig::load(),
+            config,
             plugin_host: None,
             quit_requested: false,
             session_initialized: false,
@@ -168,6 +207,11 @@ impl App {
             stats_ticker: StatsTicker::new(),
             last_stats_snapshot: None,
             stats_enabled: false,
+            framegen: None,
+            framegen_config,
+            filter_config,
+            settings_saver,
+            framegen_tapped: false,
             #[cfg(not(target_os = "android"))]
             wake_lock: None,
             #[cfg(not(target_os = "android"))]
@@ -175,6 +219,69 @@ impl App {
             #[cfg(target_os = "android")]
             wake_lock_active: false,
         }
+    }
+
+    /// The toolbar settings saved between runs.
+    fn display_settings(&self) -> DisplaySettings {
+        DisplaySettings {
+            filter: self.toolbar.filter,
+            adjust: self.toolbar.adjust,
+            backend: Some(self.toolbar.backend),
+        }
+    }
+
+    /// Pushes the toolbar's display filter (with config overrides) and
+    /// picture adjustments to the renderer.
+    fn apply_filter(&mut self) {
+        let kind = self.toolbar.filter;
+        let params = self.filter_config.params(kind);
+        let adjust = self.toolbar.adjust;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_filter(kind, params);
+            renderer.set_adjust(adjust);
+        }
+    }
+
+    /// Starts, restarts or stops frame generation to match the toolbar.
+    fn apply_framegen_setting(&mut self) {
+        self.stop_framegen();
+        let multiplier = self.toolbar.framegen_multiplier;
+        if multiplier == 0 {
+            log::info!("Frame generation off");
+            return;
+        }
+        match FrameGenStage::start(&self.framegen_config, multiplier) {
+            Ok(stage) => {
+                self.framegen = Some(stage);
+                self.connect_framegen_tap();
+            }
+            Err(e) => {
+                log::error!("Could not start frame generation: {}", e);
+                self.toolbar.framegen_multiplier = 0;
+                self.toolbar.framegen_error = Some(e.to_string());
+            }
+        }
+    }
+
+    /// Points the video source's frame tap at the frame-generation stage (or
+    /// removes it), so decoded frames skip the render loop's polling delay.
+    /// Called whenever either side is created or replaced.
+    fn connect_framegen_tap(&mut self) {
+        let tap = self.framegen.as_ref().and_then(|fg| fg.tap());
+        let wanted = tap.is_some();
+        self.framegen_tapped = match &mut self.video_source {
+            Some(video) => video.set_frame_tap(tap) && wanted,
+            None => false,
+        };
+    }
+
+    /// Stops frame generation and detaches it from the video source.
+    fn stop_framegen(&mut self) {
+        if let Some(video) = &mut self.video_source {
+            video.set_frame_tap(None);
+        }
+        self.framegen_tapped = false;
+        self.framegen = None;
     }
 
     /// Reconciles the sleep inhibitor with the current playback/recording
@@ -457,6 +564,7 @@ impl App {
                 }
 
                 self.video_source = Some(source);
+                self.connect_framegen_tap();
                 self.source_error_count = 0;
                 self.source_connected = true;
                 if let Some(host) = &self.plugin_host {
@@ -500,15 +608,47 @@ impl App {
             }
         };
 
-        let renderer = match pollster::block_on(DisplayRenderer::new(window.clone())) {
-            Ok(r) => r,
-            Err(e) => {
-                log::error!("Failed to create renderer: {}", e);
-                event_loop.exit();
-                return false;
-            }
+        let Some(renderer) = self.create_renderer(&window) else {
+            event_loop.exit();
+            return false;
         };
+        self.install_renderer(&window, renderer);
+        window.set_visible(true);
+        window.request_redraw();
+        self.window = Some(window);
+        true
+    }
 
+    /// Creates a renderer using the toolbar's backend, falling back to
+    /// wgpu's automatic choice if that backend isn't available.
+    fn create_renderer(&mut self, window: &Arc<Window>) -> Option<DisplayRenderer> {
+        let backend = self.toolbar.backend;
+        match pollster::block_on(DisplayRenderer::new(window.clone(), backend)) {
+            Ok(r) => return Some(r),
+            Err(e) if backend != GpuBackend::Auto => {
+                log::warn!(
+                    "{} renderer failed ({:#}); falling back to Auto",
+                    backend.label(),
+                    e
+                );
+                self.toolbar.backend = GpuBackend::Auto;
+            }
+            Err(e) => {
+                log::error!("Failed to create renderer: {:#}", e);
+                return None;
+            }
+        }
+        match pollster::block_on(DisplayRenderer::new(window.clone(), GpuBackend::Auto)) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                log::error!("Failed to create renderer: {:#}", e);
+                None
+            }
+        }
+    }
+
+    /// Installs `renderer` with a fresh egui context and egui renderer for it.
+    fn install_renderer(&mut self, window: &Arc<Window>, renderer: DisplayRenderer) {
         // Recreate the egui context together with the egui renderer: texture
         // deltas are incremental per-context, so a fresh renderer paired with
         // a context that already drained its font-atlas delta would never
@@ -518,7 +658,7 @@ impl App {
         let egui_state = egui_winit::State::new(
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,
-            &window,
+            window,
             None,
             None,
             None,
@@ -530,10 +670,33 @@ impl App {
         self.egui_state = Some(egui_state);
         self.egui_renderer = Some(egui_renderer);
         self.renderer = Some(renderer);
-        window.set_visible(true);
-        window.request_redraw();
-        self.window = Some(window);
-        true
+        self.apply_filter();
+    }
+
+    /// Rebuilds the renderer on the toolbar's newly chosen backend, keeping
+    /// the window. The old surface and device are dropped first: a window
+    /// can only present through one swapchain at a time.
+    fn switch_backend(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        self.egui_renderer = None;
+        self.egui_state = None;
+        self.renderer = None;
+        let Some(mut renderer) = self.create_renderer(&window) else {
+            return;
+        };
+        // Show the last frame straight away rather than black until the
+        // next one arrives.
+        if let Some(data) = &self.last_frame_data {
+            renderer.upload_frame(
+                data,
+                self.last_frame_width,
+                self.last_frame_height,
+                self.last_frame_format,
+            );
+        }
+        self.install_renderer(&window, renderer);
     }
 
     /// One-time app session setup: device discovery, video/audio capture,
@@ -583,6 +746,7 @@ impl App {
                 }
 
                 self.video_source = Some(source);
+                self.connect_framegen_tap();
                 self.source_connected = true;
             }
         }
@@ -627,6 +791,11 @@ impl App {
 }
 
 impl ApplicationHandler for App {
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Don't lose a change made in the last moment before closing.
+        self.settings_saver.flush();
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if !self.init_graphics(event_loop) {
             return;
@@ -782,6 +951,30 @@ impl ApplicationHandler for App {
                     return;
                 }
 
+                // 0. Wait for the display first. With vsync the redraw blocks
+                // here until a swapchain image is free; fetching the video
+                // frame before this wait would leave it up to one refresh
+                // stale by the time it is drawn.
+                if self.toolbar.backend_changed {
+                    self.toolbar.backend_changed = false;
+                    self.switch_backend();
+                    self.settings_saver
+                        .update(self.display_settings(), Instant::now());
+                    if self.renderer.is_none() {
+                        log::error!("No renderer after switching backend; exiting");
+                        event_loop.exit();
+                        return;
+                    }
+                }
+
+                let output = match self.renderer.as_ref().unwrap().acquire() {
+                    Ok(o) => o,
+                    Err(e) => {
+                        log::error!("Render error: {}", e);
+                        return;
+                    }
+                };
+
                 let frame_start = Instant::now();
 
                 // 1. Get next video frame, or try to reconnect
@@ -826,17 +1019,31 @@ impl ApplicationHandler for App {
                                 let _ = tx.try_send(Arc::clone(&frame.data));
                             }
 
-                            // Upload to renderer
-                            if let Some(renderer) = &mut self.renderer {
-                                renderer.upload_frame(
-                                    &frame.data,
-                                    frame.width,
-                                    frame.height,
-                                    frame.pixel_format,
-                                );
+                            if let Some(fg) = &self.framegen {
+                                // Shown later, interleaved with generated
+                                // frames, by the poll below. With a tap the
+                                // stage already has this frame.
+                                if !self.framegen_tapped {
+                                    fg.push(
+                                        Arc::clone(&frame.data),
+                                        frame.width,
+                                        frame.height,
+                                        frame.pixel_format,
+                                        frame.timestamp,
+                                    );
+                                }
+                            } else {
+                                if let Some(renderer) = &mut self.renderer {
+                                    renderer.upload_frame(
+                                        &frame.data,
+                                        frame.width,
+                                        frame.height,
+                                        frame.pixel_format,
+                                    );
+                                }
+                                self.stats.inc_displayed(false);
+                                self.last_frame_data = Some(frame.data);
                             }
-
-                            self.last_frame_data = Some(frame.data);
                         }
                         Ok(None) => {
                             // No new frame since last redraw — re-present the
@@ -901,6 +1108,31 @@ impl ApplicationHandler for App {
                     }
                 }
 
+                // 1b. Frame generation: show whichever frame is due now.
+                if self.toolbar.framegen_changed {
+                    self.toolbar.framegen_changed = false;
+                    self.apply_framegen_setting();
+                }
+                if let Some(err) = self.framegen.as_ref().and_then(|fg| fg.error()) {
+                    self.stop_framegen();
+                    self.toolbar.framegen_multiplier = 0;
+                    self.toolbar.framegen_error = Some(err);
+                }
+                if let Some(fg) = &mut self.framegen {
+                    if let Some(shown) = fg.poll(Instant::now()) {
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.upload_frame(
+                                &shown.data,
+                                shown.width,
+                                shown.height,
+                                shown.pixel_format,
+                            );
+                        }
+                        self.stats.inc_displayed(shown.generated);
+                        self.last_frame_data = Some(shown.data);
+                    }
+                }
+
                 // 2. Check toolbar action flags
                 if self.toolbar.format_changed {
                     self.toolbar.format_changed = false;
@@ -931,6 +1163,15 @@ impl ApplicationHandler for App {
                 if self.toolbar.scale_mode_changed {
                     self.toolbar.scale_mode_changed = false;
                 }
+
+                let now = Instant::now();
+                if self.toolbar.filter_changed || self.toolbar.adjust_changed {
+                    self.toolbar.filter_changed = false;
+                    self.toolbar.adjust_changed = false;
+                    self.apply_filter();
+                    self.settings_saver.update(self.display_settings(), now);
+                }
+                self.settings_saver.tick(now);
 
                 // Keep the machine (and display) awake while streaming or
                 // recording; release it when the source drops or recording
@@ -1020,13 +1261,7 @@ impl ApplicationHandler for App {
                     return;
                 };
 
-                let (output, mut encoder) = match renderer.render_frame() {
-                    Ok(r) => r,
-                    Err(e) => {
-                        log::error!("Render error: {}", e);
-                        return;
-                    }
-                };
+                let mut encoder = renderer.render_frame(&output);
 
                 // Decide whether egui has anything to draw this frame.
                 // When the source is connected and neither the toolbar nor the
@@ -1047,6 +1282,8 @@ impl ApplicationHandler for App {
                     let signal_lost = self.signal_lost;
                     let stats_enabled = self.stats_enabled;
                     let stats_snapshot = self.last_stats_snapshot;
+                    let framegen_stats = self.framegen.as_ref().map(|f| f.stats());
+                    let backend_info = renderer.backend_info.clone();
                     let raw_input = egui_state.take_egui_input(window);
                     let full_output = self.egui_ctx.run(raw_input, |ctx| {
                         if !source_connected {
@@ -1098,7 +1335,12 @@ impl ApplicationHandler for App {
                         }
                         self.toolbar.ui(ctx, &self.formats);
                         if stats_enabled {
-                            draw_stats_overlay(ctx, stats_snapshot);
+                            draw_stats_overlay(
+                                ctx,
+                                stats_snapshot,
+                                framegen_stats.clone(),
+                                &backend_info,
+                            );
                         }
                     });
                     egui_state.handle_platform_output(window, full_output.platform_output);
@@ -1186,7 +1428,12 @@ fn should_inhibit_sleep(source_connected: bool, signal_lost: bool, is_recording:
 }
 
 /// Draw the frame-stats overlay at the top-left corner. Toggled with F12.
-fn draw_stats_overlay(ctx: &egui::Context, snapshot: Option<StatsSnapshot>) {
+fn draw_stats_overlay(
+    ctx: &egui::Context,
+    snapshot: Option<StatsSnapshot>,
+    framegen: Option<FrameGenStats>,
+    backend_info: &str,
+) {
     egui::Area::new(egui::Id::new("frame_stats_overlay"))
         .anchor(egui::Align2::LEFT_TOP, egui::vec2(8.0, 8.0))
         .order(egui::Order::Foreground)
@@ -1203,6 +1450,7 @@ fn draw_stats_overlay(ctx: &egui::Context, snapshot: Option<StatsSnapshot>) {
                             .size(12.0)
                             .color(egui::Color32::from_gray(220))
                     };
+                    ui.label(label(format!("renderer {}", backend_info)));
                     match snapshot {
                         None => {
                             ui.label(label("frame stats: collecting…".to_string()));
@@ -1221,10 +1469,19 @@ fn draw_stats_overlay(ctx: &egui::Context, snapshot: Option<StatsSnapshot>) {
                             } else {
                                 egui::Color32::from_gray(220)
                             };
+                            let video = if s.displayed_generated_per_sec > 0 {
+                                format!(
+                                    "video {}/s ({} generated)",
+                                    s.displayed_per_sec, s.displayed_generated_per_sec
+                                )
+                            } else {
+                                format!("video {}/s", s.displayed_per_sec)
+                            };
                             ui.label(label(format!(
-                                "captured {}/s   rendered {}/s",
-                                s.captured_per_sec, s.rendered_per_sec
+                                "captured {}/s   {}",
+                                s.captured_per_sec, video
                             )));
+                            ui.label(label(format!("screen redraws {}/s", s.rendered_per_sec)));
                             ui.label(
                                 egui::RichText::new(format!(
                                     "dropped at capture {}/s",
@@ -1245,6 +1502,29 @@ fn draw_stats_overlay(ctx: &egui::Context, snapshot: Option<StatsSnapshot>) {
                                     .color(peak_color),
                             );
                         }
+                    }
+                    if let Some(fg) = framegen {
+                        ui.label(label(format!(
+                            "framegen {} {}x: capture→ready {:.1} ms, delay {:.1} ms",
+                            fg.backend,
+                            fg.multiplier,
+                            fg.work.as_secs_f64() * 1000.0,
+                            fg.delay.as_secs_f64() * 1000.0
+                        )));
+                        let warn = fg.late > 0 || fg.skipped > 0 || fg.display_dropped > 0;
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "generated {}  late {}  skipped {}  display-dropped {}",
+                                fg.generated, fg.late, fg.skipped, fg.display_dropped
+                            ))
+                            .monospace()
+                            .size(12.0)
+                            .color(if warn {
+                                egui::Color32::from_rgb(240, 200, 120)
+                            } else {
+                                egui::Color32::from_gray(220)
+                            }),
+                        );
                     }
                 });
         });

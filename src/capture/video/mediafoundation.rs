@@ -17,8 +17,11 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-use crate::capture::decode::{decoded_channel, DecodePool, DecodedFrame, LatestFrameReceiver};
+use crate::capture::decode::{
+    decoded_channel, DecodePool, DecodedFrame, LatestFrameReceiver, TapSlot,
+};
 use crate::capture::format::{CaptureFormat, Frame, FramePixelFormat, PixelFormat};
+use crate::capture::video::FrameTap;
 use crate::stats::FrameStats;
 use crossbeam_channel::Sender;
 
@@ -41,6 +44,8 @@ pub struct MediaFoundationSource {
     current_format: Option<CaptureFormat>,
     stats: Arc<FrameStats>,
     worker: Option<WorkerHandle>,
+    /// Optional per-frame tap, shared with the decoder threads.
+    tap: TapSlot,
     // Must be dropped last: it calls MFShutdown. `Drop for MediaFoundationSource`
     // joins the worker before any field is dropped.
     _com_initialized: ComGuard,
@@ -91,12 +96,13 @@ fn worker_loop(
     sender: Sender<DecodedFrame>,
     stop_flag: Arc<AtomicBool>,
     stats: Arc<FrameStats>,
+    tap: TapSlot,
 ) {
     // Media Foundation calls need COM on this thread. MTA is correct for a
     // worker; S_OK/S_FALSE mean we own an init and must balance it.
     let owns_com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).0 } >= 0;
 
-    match DecodePool::new(&format, sender, stats) {
+    match DecodePool::new(&format, sender, stats, tap) {
         Ok(mut pool) => read_loop(&reader.0, &mut pool, &stop_flag),
         Err(e) => log::error!("mediafoundation worker: {:#}", e),
     }
@@ -234,6 +240,7 @@ impl MediaFoundationSource {
             current_format: None,
             stats,
             worker: None,
+            tap: TapSlot::default(),
             _com_initialized: com_guard,
         })
     }
@@ -476,10 +483,11 @@ impl VideoSource for MediaFoundationSource {
         let worker_stop = Arc::clone(&stop_flag);
         let worker_stats = Arc::clone(&self.stats);
         let reader = SendReader(self.reader.clone());
+        let tap = Arc::clone(&self.tap);
 
         let thread = std::thread::Builder::new()
             .name("mf-capture".into())
-            .spawn(move || worker_loop(reader, format, frame_tx, worker_stop, worker_stats))
+            .spawn(move || worker_loop(reader, format, frame_tx, worker_stop, worker_stats, tap))
             .context("Failed to spawn Media Foundation capture thread")?;
 
         self.worker = Some(WorkerHandle {
@@ -503,7 +511,7 @@ impl VideoSource for MediaFoundationSource {
         Ok(latest.map(|raw| Frame {
             width: raw.width,
             height: raw.height,
-            data: Arc::new(raw.data),
+            data: raw.data,
             pixel_format: FramePixelFormat::Rgba8,
             timestamp: raw.timestamp,
         }))
@@ -512,5 +520,12 @@ impl VideoSource for MediaFoundationSource {
     fn stop(&mut self) -> Result<()> {
         self.shutdown_worker();
         Ok(())
+    }
+
+    fn set_frame_tap(&mut self, tap: Option<FrameTap>) -> bool {
+        if let Ok(mut slot) = self.tap.lock() {
+            *slot = tap;
+        }
+        true
     }
 }

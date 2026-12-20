@@ -19,3 +19,55 @@ enabled = true
 # [plugins.stream-output]
 # enabled = false
 # url = "rtmp://live.example.com/stream"
+
+# Display filter applied when drawing the picture: "none", "scanlines" or
+# "crt". Also switchable from the toolbar ("Filter"). Costs almost nothing.
+[display]
+filter = "none"
+# Graphics API that draws the picture (Windows): "auto" (wgpu's choice,
+# Vulkan), "vulkan" or "dx12". Also switchable live from the toolbar ("GPU")
+# to compare latency; F12 shows which one is active.
+# backend = "auto"
+
+# Optional tweaks, applied to both filters. Defaults shown are the CRT preset.
+# [display.crt]
+# virtual_lines = 0         # scanlines across the picture; 0 = auto (one per
+#                           # source line for low-res sources like 240p, about
+#                           # one per 3 screen pixels for HD sources)
+# scanline_strength = 0.65  # 0..1
+# mask_strength = 0.35      # phosphor mask, 0..1
+# mask = "aperture"         # "aperture" (stripes) or "shadow" (staggered dots)
+# curvature = 0.04          # 0 = flat
+# vignette = 0.25           # 0 = none
+# glow = 0.15               # 0 = none
+
+# Picture adjustments, applied on the GPU (no measurable cost). Also
+# adjustable live from the toolbar ("Picture"). All neutral by default.
+#
+# Filter and picture changes made in the toolbar are saved automatically to
+# display.toml (next to this file) and win over the values below; delete
+# display.toml to go back to these.
+# [adjust]
+# brightness = 0.0    # -1..1
+# contrast = 0.0      # -1..1
+# saturation = 0.0    # -1..1 (-1 = greyscale)
+# gamma = 1.0         # 0.5..2 (>1 lifts shadows)
+# temperature = 0.0   # -1..1 (cool..warm)
+# sharpen = 0.0       # 0..1, contrast-adaptive (no halos)
+
+# Frame generation: inserts generated frames between captured ones to raise
+# the displayed frame rate. Adds latency (roughly half a source frame plus
+# processing). Can also be switched on from the toolbar ("Frame gen").
+[framegen]
+enabled = false
+backend = "maxine"   # "maxine" (NVIDIA RTX 40/50, Windows) or "blend" (cross-fade, for testing)
+multiplier = 2       # 2, 3 or 4
+
+# NVIDIA Maxine Video Frame Generation. Needs the Maxine Video Effects SDK
+# (free NVIDIA Developer Program account) with the VFG feature installed:
+#   .\install_feature.ps1 -gpu 89 -features nvvfxvideoframegeneration
+[framegen.maxine]
+# Folder containing NVVideoEffects.dll. Defaults to %NV_VIDEO_EFFECTS_PATH%,
+# then %ProgramFiles%\NVIDIA Corporation\NVIDIA Video Effects.
+# sdk_dir = 'C:\path\to\VideoFX\bin'
+mode = "medium"      # low | medium | high (high is slow above 1080p)

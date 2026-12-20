@@ -3577,6 +3577,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "shadowcast-framegen-maxine"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "log",
+ "shadowcast-core",
+ "toml",
+]
+
+[[package]]
 name = "shadowcast-player"
 version = "0.1.0"
 dependencies = [
@@ -3604,6 +3614,7 @@ dependencies = [
  "pollster",
  "ringbuf",
  "shadowcast-core",
+ "shadowcast-framegen-maxine",
  "shadowcast-plugin-logger",
  "toml",
  "v4l",

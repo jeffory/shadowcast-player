@@ -4,6 +4,9 @@ use anyhow::Result;
 use winit::window::Window;
 
 use crate::capture::format::FramePixelFormat;
+use crate::render::adjust::PictureAdjust;
+use crate::render::backend::GpuBackend;
+use crate::render::filter::{effective_lines, FilterKind, FilterParams, MaskType};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScaleMode {
@@ -31,11 +34,61 @@ impl ScaleMode {
     ];
 }
 
+/// Mirrors `QuadUniforms` in shader.wgsl (96 bytes, same field order).
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct QuadUniforms {
     scale: [f32; 2],
     offset: [f32; 2],
+    lines: f32,
+    scanline_strength: f32,
+    mask_strength: f32,
+    curvature: f32,
+    vignette: f32,
+    glow: f32,
+    mode: u32,
+    mask_type: u32,
+    source_size: [f32; 2],
+    line_px: f32,
+    _pad: f32,
+    brightness: f32,
+    contrast: f32,
+    saturation: f32,
+    gamma: f32,
+    temperature: f32,
+    sharpen: f32,
+    adjust: u32,
+    _pad2: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<QuadUniforms>() == 96);
+
+impl QuadUniforms {
+    fn quad(scale: [f32; 2]) -> Self {
+        Self {
+            scale,
+            offset: [0.0, 0.0],
+            lines: 0.0,
+            scanline_strength: 0.0,
+            mask_strength: 0.0,
+            curvature: 0.0,
+            vignette: 0.0,
+            glow: 0.0,
+            mode: 0,
+            mask_type: 0,
+            source_size: [1.0, 1.0],
+            line_px: 0.0,
+            _pad: 0.0,
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            gamma: 1.0,
+            temperature: 0.0,
+            sharpen: 0.0,
+            adjust: 0,
+            _pad2: 0.0,
+        }
+    }
 }
 
 pub struct DisplayRenderer {
@@ -55,12 +108,18 @@ pub struct DisplayRenderer {
     pub uniform_buffer: wgpu::Buffer,
     pub uniform_bind_group: wgpu::BindGroup,
     _uniform_bind_group_layout: wgpu::BindGroupLayout,
+    filter: FilterKind,
+    filter_params: FilterParams,
+    adjust: PictureAdjust,
+    /// What is drawing the picture, e.g. "DirectX 12 · NVIDIA GeForce RTX
+    /// 4080", for the stats overlay.
+    pub backend_info: String,
 }
 
 impl DisplayRenderer {
-    pub async fn new(window: Arc<Window>) -> Result<Self> {
+    pub async fn new(window: Arc<Window>, backend: GpuBackend) -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
+            backends: backend.backends(),
             ..Default::default()
         });
 
@@ -73,7 +132,7 @@ impl DisplayRenderer {
                 force_fallback_adapter: false,
             })
             .await
-            .ok_or_else(|| anyhow::anyhow!("Failed to find a suitable GPU adapter"))?;
+            .ok_or_else(|| anyhow::anyhow!("No {} GPU adapter for this window", backend.label()))?;
 
         let (device, queue) = adapter
             .request_device(
@@ -120,6 +179,25 @@ impl DisplayRenderer {
         };
         surface.configure(&device, &surface_config);
 
+        let info = adapter.get_info();
+        let backend_info = format!(
+            "{} · {}",
+            match info.backend {
+                wgpu::Backend::Dx12 => "DirectX 12",
+                wgpu::Backend::Vulkan => "Vulkan",
+                wgpu::Backend::Metal => "Metal",
+                wgpu::Backend::Gl => "OpenGL",
+                other => other.to_str(),
+            },
+            info.name,
+        );
+        log::info!("Renderer: {} ({:?})", backend_info, surface_config.format);
+
+        // Catch shader/pipeline errors instead of letting wgpu treat them as
+        // fatal, so a backend that can't build them falls back (see
+        // `App::create_renderer`) rather than crashing the player.
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fullscreen quad shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
@@ -152,7 +230,8 @@ impl DisplayRenderer {
                 label: Some("uniform bind group layout"),
                 entries: &[wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    // Fragment too: the display filter reads its settings here.
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -182,10 +261,7 @@ impl DisplayRenderer {
         queue.write_buffer(
             &uniform_buffer,
             0,
-            bytemuck::cast_slice(&[QuadUniforms {
-                scale: [1.0, 1.0],
-                offset: [0.0, 0.0],
-            }]),
+            bytemuck::cast_slice(&[QuadUniforms::quad([1.0, 1.0])]),
         );
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -228,6 +304,14 @@ impl DisplayRenderer {
             cache: None,
         });
 
+        if let Some(e) = device.pop_error_scope().await {
+            anyhow::bail!(
+                "{} could not build the video pipeline: {}",
+                backend.label(),
+                e
+            );
+        }
+
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("video sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -256,6 +340,10 @@ impl DisplayRenderer {
             uniform_buffer,
             uniform_bind_group,
             _uniform_bind_group_layout: uniform_bind_group_layout,
+            filter: FilterKind::None,
+            filter_params: FilterParams::preset(FilterKind::None),
+            adjust: PictureAdjust::default(),
+            backend_info,
         })
     }
 
@@ -356,55 +444,93 @@ impl DisplayRenderer {
         self.texture_format = format;
     }
 
+    /// Selects the display filter applied in the final draw.
+    pub fn set_filter(&mut self, kind: FilterKind, params: FilterParams) {
+        self.filter = kind;
+        self.filter_params = params;
+    }
+
+    /// Sets the picture adjustments applied in the final draw.
+    pub fn set_adjust(&mut self, adjust: PictureAdjust) {
+        self.adjust = adjust;
+    }
+
+    /// Updates the quad placement (and the filter settings, which depend on
+    /// the on-screen size). Cheap; called every frame.
     pub fn set_scale_mode(&self, mode: ScaleMode, video_w: u32, video_h: u32) {
         let surface_w = self.surface_config.width as f32;
         let surface_h = self.surface_config.height as f32;
-        let video_w = video_w as f32;
-        let video_h = video_h as f32;
+        let vw = video_w.max(1) as f32;
+        let vh = video_h.max(1) as f32;
 
-        let uniforms = match mode {
-            ScaleMode::Stretch => QuadUniforms {
-                scale: [1.0, 1.0],
-                offset: [0.0, 0.0],
-            },
-            ScaleMode::Fit => {
-                let scale_x = surface_w / video_w;
-                let scale_y = surface_h / video_h;
-                let scale = scale_x.min(scale_y);
-                let w = (video_w * scale) / surface_w;
-                let h = (video_h * scale) / surface_h;
-                QuadUniforms {
-                    scale: [w, h],
-                    offset: [0.0, 0.0],
-                }
+        // Fraction of the surface the quad covers on each axis.
+        let scale = match mode {
+            ScaleMode::Stretch => [1.0, 1.0],
+            ScaleMode::Fit | ScaleMode::Fill => {
+                let sx = surface_w / vw;
+                let sy = surface_h / vh;
+                let s = if mode == ScaleMode::Fit {
+                    sx.min(sy)
+                } else {
+                    sx.max(sy)
+                };
+                [(vw * s) / surface_w, (vh * s) / surface_h]
             }
-            ScaleMode::Fill => {
-                let scale_x = surface_w / video_w;
-                let scale_y = surface_h / video_h;
-                let scale = scale_x.max(scale_y);
-                let w = (video_w * scale) / surface_w;
-                let h = (video_h * scale) / surface_h;
-                QuadUniforms {
-                    scale: [w, h],
-                    offset: [0.0, 0.0],
-                }
-            }
-            ScaleMode::NoScale => {
-                let w = video_w / surface_w;
-                let h = video_h / surface_h;
-                QuadUniforms {
-                    scale: [w, h],
-                    offset: [0.0, 0.0],
-                }
-            }
+            ScaleMode::NoScale => [vw / surface_w, vh / surface_h],
         };
 
+        let mut u = QuadUniforms::quad(scale);
+        u.source_size = [vw, vh];
+        let a = &self.adjust;
+        if !a.is_neutral() {
+            u.adjust = 1;
+            u.brightness = a.brightness;
+            u.contrast = a.contrast;
+            u.saturation = a.saturation;
+            u.gamma = a.gamma;
+            u.temperature = a.temperature;
+            u.sharpen = a.sharpen;
+        }
+        if self.filter != FilterKind::None {
+            let p = &self.filter_params;
+            let display_h = scale[1] * surface_h;
+            let lines = effective_lines(p.virtual_lines, video_h, display_h);
+            u.mode = 1;
+            u.lines = lines;
+            u.line_px = display_h / lines;
+            u.scanline_strength = p.scanline_strength;
+            u.mask_strength = p.mask_strength;
+            u.mask_type = match p.mask {
+                MaskType::ApertureGrille => 0,
+                MaskType::ShadowMask => 1,
+            };
+            u.curvature = p.curvature;
+            u.vignette = p.vignette;
+            u.glow = p.glow;
+        }
+
         self.queue
-            .write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
+            .write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[u]));
     }
 
-    pub fn render_frame(&self) -> Result<(wgpu::SurfaceTexture, wgpu::CommandEncoder)> {
-        let output = self.surface.get_current_texture()?;
+    /// Waits for the next swapchain image. With vsync this is where a redraw
+    /// blocks until the display is ready, so take the newest video frame
+    /// *after* this returns: a frame fetched before the wait would be up to
+    /// one refresh old by the time it is drawn. Reconfigures and retries once
+    /// if the surface went stale (e.g. after a mode change).
+    pub fn acquire(&self) -> Result<wgpu::SurfaceTexture> {
+        let output = match self.surface.get_current_texture() {
+            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
+                self.surface.configure(&self.device, &self.surface_config);
+                self.surface.get_current_texture()
+            }
+            r => r,
+        };
+        Ok(output?)
+    }
+
+    /// Records the video pass into `output` (from [`Self::acquire`]).
+    pub fn render_frame(&self, output: &wgpu::SurfaceTexture) -> wgpu::CommandEncoder {
         let view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -439,7 +565,7 @@ impl DisplayRenderer {
             }
         }
 
-        Ok((output, encoder))
+        encoder
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {

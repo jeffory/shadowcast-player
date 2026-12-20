@@ -10,9 +10,12 @@ A cross-platform media player for the [Genki ShadowCast 2 and ShadowCast 3](http
 - **Screenshots** - Save the current frame as PNG
 - **Format selection** - Choose resolution, frame rate, and pixel format from device capabilities
 - **Scaling modes** - Fit, Fill, Stretch, and 100% (native resolution)
+- **Picture adjustments** - Brightness, contrast, saturation, gamma, colour temperature and contrast-adaptive sharpening, with live sliders in the toolbar; the filter and picture settings are remembered between runs
+- **Choice of graphics API (Windows)** - Draw with Vulkan or DirectX 12, switchable live from the toolbar ("GPU") so you can compare latency; the F12 overlay shows which is active
+- **CRT and scanline filters** - Retro display looks with scanlines, phosphor mask, curvature and glow, selectable from the toolbar (tweak in `[display]` in the config)
 - **Volume control** - Adjustable via the toolbar overlay
 - **Auto-reconnect** - Automatically reconnects when the device is unplugged and reattached. Audio retry uses exponential backoff (2s → 4s → 8s → 30s) so a missing audio device doesn't stall the render thread
-- **Frame-stats overlay** (F12) - Live counters for captured / rendered / dropped frames and peak frame time, with once-per-second log lines
+- **Frame-stats overlay** (F12) - Live counters for captured / displayed / dropped frames and peak frame time, with once-per-second log lines
 - **Zero-copy capture path on macOS** - BGRA pixel data from AVFoundation flows straight to the GPU via a `Bgra8UnormSrgb` texture; no CPU colorspace conversion on the hot path
 - **Cross-platform** - Linux (V4L2), macOS (AVFoundation), Windows (MediaFoundation)
 
@@ -33,13 +36,16 @@ The toolbar overlay appears when you move the mouse and auto-hides after a short
 Press `F12` to show a small overlay in the top-left corner with live pipeline counters, refreshed once per second:
 
 ```
-captured 60/s   rendered 60/s
+captured 60/s   video 60/s
+screen redraws 144/s
 dropped at capture 0/s
+dropped at render 0/s
 peak frame 14.22 ms
 ```
 
 - **captured** — frames delivered by the capture backend.
-- **rendered** — frames that reached the GPU and were presented.
+- **video** — new pictures put on screen: the video frame rate you actually see. With frame generation on it reads e.g. `video 120/s (60 generated)`.
+- **screen redraws** — times the window was redrawn. This follows the monitor's refresh rate (vsync) and re-shows the last picture when no new frame has arrived, so it is not the video frame rate.
 - **dropped at capture** — frames the backend discarded because the render thread's channel was full. Non-zero means the render loop can't keep up; the label turns red.
 - **peak frame** — worst-case `RedrawRequested` handler duration in the last second. Amber above 18 ms, red above 25 ms (at 60 fps the vsync budget is 16.67 ms).
 
