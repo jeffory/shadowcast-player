@@ -131,6 +131,8 @@ pub trait AudioSampleReceiver {
 /// plays it through the default output device for live monitoring, and optionally
 /// sends samples to an encoder channel when recording is enabled.
 pub struct CpalAudioSource {
+    // Android uses the default AAudio input, so the names go unread there.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     device_names: Vec<String>,
     volume: Arc<AtomicU32>,
     recording: Arc<AtomicBool>,
@@ -222,6 +224,11 @@ impl AudioSource for CpalAudioSource {
         #[cfg(target_os = "android")]
         let matched: Vec<&cpal::Device> = matched_owned.iter().collect();
 
+        #[cfg(target_os = "android")]
+        let input_device = matched
+            .first()
+            .context("No default audio input device available (AAudio)")?;
+        #[cfg(not(target_os = "android"))]
         let input_device = matched.first().context(format!(
             "No input device found matching any of: {:?}",
             self.device_names

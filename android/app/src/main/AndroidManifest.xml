@@ -11,6 +11,7 @@
 
     <application
         android:label="ShadowCast Player"
+        android:icon="@mipmap/ic_launcher"
         android:hasCode="true">
         <activity
             android:name=".MainActivity"

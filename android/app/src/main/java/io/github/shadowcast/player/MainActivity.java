@@ -146,6 +146,25 @@ public class MainActivity extends NativeActivity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        if (connection == null) {
+            scanForShadowcast();
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        // Close the USB connection while backgrounded: Rust has already torn
+        // down its capture source (winit suspended()), and re-wrapping a fd
+        // whose interfaces were released proved flaky (~25s of retry churn).
+        // A fresh UsbDeviceConnection on onStart makes resume deterministic.
+        // Permission persists, so no dialog re-appears.
+        closeShadowcast();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         if (connection == null) {
@@ -161,6 +180,13 @@ public class MainActivity extends NativeActivity {
             usbReceiver = null;
         }
         super.onDestroy();
+        if (isFinishing()) {
+            // winit's event loop cannot be re-created in the same process; a
+            // relaunch into a cached process shows a stuck splash. Exit so
+            // the next launch gets a fresh process (standard NativeActivity+
+            // winit practice).
+            System.exit(0);
+        }
     }
 
     private void handleIntentOrScan(Intent intent) {
