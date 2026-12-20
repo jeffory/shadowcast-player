@@ -25,8 +25,11 @@ use crate::plugin::PluginHost;
 #[cfg(not(target_os = "android"))]
 use crate::record::encoder::{Encoder, EncoderConfig, FfmpegEncoder};
 use crate::record::screenshot::take_screenshot;
+use crate::render::adjust::PictureAdjust;
 use crate::render::display::DisplayRenderer;
+use crate::render::filter::FilterConfig;
 use crate::render::overlay::Toolbar;
+use crate::settings::{DisplaySettings, SettingsSaver};
 
 /// Number of consecutive frame errors before considering the source disconnected.
 const DISCONNECT_THRESHOLD: u32 = 30;
@@ -97,6 +100,9 @@ pub struct App {
     /// Running frame-generation stage, when enabled from the toolbar/config.
     framegen: Option<FrameGenStage>,
     framegen_config: FrameGenConfig,
+    filter_config: FilterConfig,
+    /// Saves toolbar display settings (filter, picture) between runs.
+    settings_saver: SettingsSaver,
     /// The video source feeds `framegen` directly via a frame tap, so the
     /// render loop must not forward frames to it as well.
     framegen_tapped: bool,
@@ -137,7 +143,20 @@ impl App {
     pub fn new() -> Self {
         let config = AppConfig::load();
         let framegen_config = FrameGenConfig::from_table(config.framegen.as_ref());
+        let filter_config = FilterConfig::from_table(config.display.as_ref());
         let mut toolbar = Toolbar::new();
+        if let Some(kind) = filter_config.initial {
+            toolbar.filter = kind;
+        }
+        toolbar.adjust = PictureAdjust::from_table(config.adjust.as_ref());
+        // Settings saved from the toolbar last time win over the config.
+        let settings_path = DisplaySettings::default_path();
+        let saved = DisplaySettings::load(&settings_path);
+        if let Some(s) = saved {
+            toolbar.filter = s.filter;
+            toolbar.adjust = s.adjust;
+        }
+        let settings_saver = SettingsSaver::new(settings_path, saved);
         if framegen_config.enabled {
             // Started on the first redraw via the toolbar's change flag.
             toolbar.framegen_multiplier = framegen_config.multiplier;
@@ -179,6 +198,8 @@ impl App {
             stats_enabled: false,
             framegen: None,
             framegen_config,
+            filter_config,
+            settings_saver,
             framegen_tapped: false,
             #[cfg(not(target_os = "android"))]
             wake_lock: None,
@@ -186,6 +207,18 @@ impl App {
             wake_lock_failed: false,
             #[cfg(target_os = "android")]
             wake_lock_active: false,
+        }
+    }
+
+    /// Pushes the toolbar's display filter (with config overrides) and
+    /// picture adjustments to the renderer.
+    fn apply_filter(&mut self) {
+        let kind = self.toolbar.filter;
+        let params = self.filter_config.params(kind);
+        let adjust = self.toolbar.adjust;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_filter(kind, params);
+            renderer.set_adjust(adjust);
         }
     }
 
@@ -577,6 +610,7 @@ impl App {
         self.egui_state = Some(egui_state);
         self.egui_renderer = Some(egui_renderer);
         self.renderer = Some(renderer);
+        self.apply_filter();
         window.set_visible(true);
         window.request_redraw();
         self.window = Some(window);
@@ -675,6 +709,11 @@ impl App {
 }
 
 impl ApplicationHandler for App {
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Don't lose a change made in the last moment before closing.
+        self.settings_saver.flush();
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if !self.init_graphics(event_loop) {
             return;
@@ -1007,6 +1046,21 @@ impl ApplicationHandler for App {
                 if self.toolbar.scale_mode_changed {
                     self.toolbar.scale_mode_changed = false;
                 }
+
+                let now = Instant::now();
+                if self.toolbar.filter_changed || self.toolbar.adjust_changed {
+                    self.toolbar.filter_changed = false;
+                    self.toolbar.adjust_changed = false;
+                    self.apply_filter();
+                    self.settings_saver.update(
+                        DisplaySettings {
+                            filter: self.toolbar.filter,
+                            adjust: self.toolbar.adjust,
+                        },
+                        now,
+                    );
+                }
+                self.settings_saver.tick(now);
 
                 // Keep the machine (and display) awake while streaming or
                 // recording; release it when the source drops or recording

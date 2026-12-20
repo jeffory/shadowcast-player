@@ -6,6 +6,10 @@ pub struct AppConfig {
     pub plugins: HashMap<String, PluginEntry>,
     /// The raw `[framegen]` section, parsed by `crate::framegen`.
     pub framegen: Option<toml::Table>,
+    /// The raw `[display]` section, parsed by `crate::render::filter`.
+    pub display: Option<toml::Table>,
+    /// The raw `[adjust]` section, parsed by `crate::render::adjust`.
+    pub adjust: Option<toml::Table>,
 }
 
 #[derive(Debug)]
@@ -64,11 +68,18 @@ impl AppConfig {
         }
 
         let framegen = table.get("framegen").and_then(|v| v.as_table()).cloned();
+        let display = table.get("display").and_then(|v| v.as_table()).cloned();
+        let adjust = table.get("adjust").and_then(|v| v.as_table()).cloned();
 
-        AppConfig { plugins, framegen }
+        AppConfig {
+            plugins,
+            framegen,
+            display,
+            adjust,
+        }
     }
 
-    fn config_path() -> PathBuf {
+    pub fn config_path() -> PathBuf {
         #[cfg(target_os = "android")]
         {
             crate::android::config_path()

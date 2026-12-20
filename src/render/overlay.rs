@@ -1,5 +1,7 @@
 use crate::capture::format::CaptureFormat;
+use crate::render::adjust::{self, PictureAdjust};
 use crate::render::display::ScaleMode;
+use crate::render::filter::FilterKind;
 use std::time::{Duration, Instant};
 
 pub struct Toolbar {
@@ -20,6 +22,12 @@ pub struct Toolbar {
     pub format_changed: bool,
     pub scale_mode: ScaleMode,
     pub scale_mode_changed: bool,
+    pub filter: FilterKind,
+    pub filter_changed: bool,
+    pub adjust: PictureAdjust,
+    pub adjust_changed: bool,
+    /// Whether the picture-adjustment panel is open.
+    picture_open: bool,
     /// Frame generation multiplier; 0 means off.
     pub framegen_multiplier: u32,
     pub framegen_changed: bool,
@@ -49,6 +57,11 @@ impl Toolbar {
             format_changed: false,
             scale_mode: ScaleMode::Fit,
             scale_mode_changed: false,
+            filter: FilterKind::None,
+            filter_changed: false,
+            adjust: PictureAdjust::default(),
+            adjust_changed: false,
+            picture_open: false,
             framegen_multiplier: 0,
             framegen_changed: false,
             framegen_error: None,
@@ -80,12 +93,63 @@ impl Toolbar {
     /// from `ui()` so the render loop can skip the egui pass entirely when
     /// nothing is being drawn.
     pub fn tick(&mut self) {
+        // Keep the toolbar up while the picture panel is open.
+        if self.picture_open {
+            self.last_mouse_over = Some(Instant::now());
+        }
         if self.visible {
             if let Some(last) = self.last_mouse_over {
                 if last.elapsed() > self.auto_hide_delay {
                     self.visible = false;
                 }
             }
+        }
+    }
+
+    /// Slider panel for the picture adjustments, floating above the toolbar.
+    fn picture_panel(&mut self, ctx: &egui::Context) {
+        let before = self.adjust;
+        egui::Area::new(egui::Id::new("picture_panel"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -70.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(0, 0, 0, 210))
+                    .inner_margin(egui::Margin::same(12))
+                    .corner_radius(8.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("picture_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                let a = &mut self.adjust;
+                                let row = |ui: &mut egui::Ui,
+                                               name: &str,
+                                               v: &mut f32,
+                                               range: std::ops::RangeInclusive<f32>| {
+                                    ui.label(name);
+                                    ui.add(egui::Slider::new(v, range).fixed_decimals(2));
+                                    ui.end_row();
+                                };
+                                row(ui, "Brightness", &mut a.brightness, adjust::BRIGHTNESS);
+                                row(ui, "Contrast", &mut a.contrast, adjust::CONTRAST);
+                                row(ui, "Saturation", &mut a.saturation, adjust::SATURATION);
+                                row(ui, "Gamma", &mut a.gamma, adjust::GAMMA);
+                                row(ui, "Temperature", &mut a.temperature, adjust::TEMPERATURE);
+                                row(ui, "Sharpen", &mut a.sharpen, adjust::SHARPEN);
+                            });
+                        ui.horizontal(|ui| {
+                            if ui.button("Reset").clicked() {
+                                self.adjust = PictureAdjust::default();
+                            }
+                            if ui.button("Close").clicked() {
+                                self.picture_open = false;
+                            }
+                        });
+                    });
+            });
+        if self.adjust != before {
+            self.adjust_changed = true;
         }
     }
 
@@ -168,6 +232,43 @@ impl Toolbar {
 
                                 ui.separator();
 
+                                // Display filter
+                                let old_filter = self.filter;
+                                egui::ComboBox::from_id_salt("display_filter")
+                                    .selected_text(format!("Filter: {}", self.filter.label()))
+                                    .show_ui(ui, |ui| {
+                                        for kind in FilterKind::ALL {
+                                            ui.selectable_value(
+                                                &mut self.filter,
+                                                kind,
+                                                kind.label(),
+                                            );
+                                        }
+                                    });
+                                if self.filter != old_filter {
+                                    self.filter_changed = true;
+                                    self.last_mouse_over = Some(Instant::now());
+                                }
+
+                                // Picture adjustments panel toggle
+                                let label = if self.adjust.is_neutral() {
+                                    "Picture"
+                                } else {
+                                    "Picture •"
+                                };
+                                if ui
+                                    .selectable_label(self.picture_open, label)
+                                    .on_hover_text(
+                                        "Brightness, contrast, saturation, gamma, \
+                                         colour temperature and sharpening",
+                                    )
+                                    .clicked()
+                                {
+                                    self.picture_open = !self.picture_open;
+                                }
+
+                                ui.separator();
+
                                 // Frame generation
                                 let fg_label = |m: u32| {
                                     if m == 0 {
@@ -244,6 +345,10 @@ impl Toolbar {
                             });
                         });
                 });
+        }
+
+        if self.visible && self.picture_open {
+            self.picture_panel(ctx);
         }
 
         // Request repaint for continuous timer updates

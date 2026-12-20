@@ -10,6 +10,8 @@ A cross-platform media player for the [Genki ShadowCast 2 and ShadowCast 3](http
 - **Screenshots** - Save the current frame as PNG
 - **Format selection** - Choose resolution, frame rate, and pixel format from device capabilities
 - **Scaling modes** - Fit, Fill, Stretch, and 100% (native resolution)
+- **Picture adjustments** - Brightness, contrast, saturation, gamma, colour temperature and contrast-adaptive sharpening, with live sliders in the toolbar; the filter and picture settings are remembered between runs
+- **CRT and scanline filters** - Retro display looks with scanlines, phosphor mask, curvature and glow, selectable from the toolbar (tweak in `[display]` in the config)
 - **Volume control** - Adjustable via the toolbar overlay
 - **Auto-reconnect** - Automatically reconnects when the device is unplugged and reattached. Audio retry uses exponential backoff (2s → 4s → 8s → 30s) so a missing audio device doesn't stall the render thread
 - **Frame-stats overlay** (F12) - Live counters for captured / displayed / dropped frames and peak frame time, with once-per-second log lines

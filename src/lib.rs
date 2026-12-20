@@ -7,4 +7,5 @@ pub mod framegen;
 pub mod plugin;
 pub mod record;
 pub mod render;
+pub mod settings;
 pub mod stats;
