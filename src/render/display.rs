@@ -5,6 +5,7 @@ use winit::window::Window;
 
 use crate::capture::format::FramePixelFormat;
 use crate::render::adjust::PictureAdjust;
+use crate::render::backend::GpuBackend;
 use crate::render::filter::{effective_lines, FilterKind, FilterParams, MaskType};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,12 +111,15 @@ pub struct DisplayRenderer {
     filter: FilterKind,
     filter_params: FilterParams,
     adjust: PictureAdjust,
+    /// What is drawing the picture, e.g. "DirectX 12 · NVIDIA GeForce RTX
+    /// 4080", for the stats overlay.
+    pub backend_info: String,
 }
 
 impl DisplayRenderer {
-    pub async fn new(window: Arc<Window>) -> Result<Self> {
+    pub async fn new(window: Arc<Window>, backend: GpuBackend) -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
+            backends: backend.backends(),
             ..Default::default()
         });
 
@@ -128,7 +132,7 @@ impl DisplayRenderer {
                 force_fallback_adapter: false,
             })
             .await
-            .ok_or_else(|| anyhow::anyhow!("Failed to find a suitable GPU adapter"))?;
+            .ok_or_else(|| anyhow::anyhow!("No {} GPU adapter for this window", backend.label()))?;
 
         let (device, queue) = adapter
             .request_device(
@@ -174,6 +178,25 @@ impl DisplayRenderer {
             desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &surface_config);
+
+        let info = adapter.get_info();
+        let backend_info = format!(
+            "{} · {}",
+            match info.backend {
+                wgpu::Backend::Dx12 => "DirectX 12",
+                wgpu::Backend::Vulkan => "Vulkan",
+                wgpu::Backend::Metal => "Metal",
+                wgpu::Backend::Gl => "OpenGL",
+                other => other.to_str(),
+            },
+            info.name,
+        );
+        log::info!("Renderer: {} ({:?})", backend_info, surface_config.format);
+
+        // Catch shader/pipeline errors instead of letting wgpu treat them as
+        // fatal, so a backend that can't build them falls back (see
+        // `App::create_renderer`) rather than crashing the player.
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fullscreen quad shader"),
@@ -281,6 +304,14 @@ impl DisplayRenderer {
             cache: None,
         });
 
+        if let Some(e) = device.pop_error_scope().await {
+            anyhow::bail!(
+                "{} could not build the video pipeline: {}",
+                backend.label(),
+                e
+            );
+        }
+
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("video sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -312,6 +343,7 @@ impl DisplayRenderer {
             filter: FilterKind::None,
             filter_params: FilterParams::preset(FilterKind::None),
             adjust: PictureAdjust::default(),
+            backend_info,
         })
     }
 

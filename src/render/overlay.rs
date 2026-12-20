@@ -1,5 +1,6 @@
 use crate::capture::format::CaptureFormat;
 use crate::render::adjust::{self, PictureAdjust};
+use crate::render::backend::GpuBackend;
 use crate::render::display::ScaleMode;
 use crate::render::filter::FilterKind;
 use std::time::{Duration, Instant};
@@ -26,6 +27,9 @@ pub struct Toolbar {
     pub filter_changed: bool,
     pub adjust: PictureAdjust,
     pub adjust_changed: bool,
+    /// Graphics API drawing the picture; switching rebuilds the renderer.
+    pub backend: GpuBackend,
+    pub backend_changed: bool,
     /// Whether the picture-adjustment panel is open.
     picture_open: bool,
     /// Frame generation multiplier; 0 means off.
@@ -61,6 +65,8 @@ impl Toolbar {
             filter_changed: false,
             adjust: PictureAdjust::default(),
             adjust_changed: false,
+            backend: GpuBackend::Auto,
+            backend_changed: false,
             picture_open: false,
             framegen_multiplier: 0,
             framegen_changed: false,
@@ -248,6 +254,31 @@ impl Toolbar {
                                 if self.filter != old_filter {
                                     self.filter_changed = true;
                                     self.last_mouse_over = Some(Instant::now());
+                                }
+
+                                // Graphics backend (only where there's a choice)
+                                if GpuBackend::ALL.len() > 1 {
+                                    let old_backend = self.backend;
+                                    egui::ComboBox::from_id_salt("gpu_backend")
+                                        .selected_text(format!("GPU: {}", self.backend.label()))
+                                        .show_ui(ui, |ui| {
+                                            for &b in GpuBackend::ALL {
+                                                ui.selectable_value(
+                                                    &mut self.backend,
+                                                    b,
+                                                    b.label(),
+                                                );
+                                            }
+                                        })
+                                        .response
+                                        .on_hover_text(
+                                            "Graphics API used to draw the picture. Switch to \
+                                             compare latency; F12 shows which is active.",
+                                        );
+                                    if self.backend != old_backend {
+                                        self.backend_changed = true;
+                                        self.last_mouse_over = Some(Instant::now());
+                                    }
                                 }
 
                                 // Picture adjustments panel toggle

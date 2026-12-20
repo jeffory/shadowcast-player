@@ -24,6 +24,10 @@ enabled = true
 # "crt". Also switchable from the toolbar ("Filter"). Costs almost nothing.
 [display]
 filter = "none"
+# Graphics API that draws the picture (Windows): "auto" (wgpu's choice,
+# Vulkan), "vulkan" or "dx12". Also switchable live from the toolbar ("GPU")
+# to compare latency; F12 shows which one is active.
+# backend = "auto"
 
 # Optional tweaks, applied to both filters. Defaults shown are the CRT preset.
 # [display.crt]

@@ -1,5 +1,5 @@
 //! Settings changed from the toolbar that persist between runs (display
-//! filter and picture adjustments).
+//! filter, picture adjustments and graphics backend).
 //!
 //! Stored in `display.toml` next to `shadowcast.toml`, written by the player:
 //! the hand-edited config (and its comments) is never rewritten. Values saved
@@ -10,12 +10,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::render::adjust::PictureAdjust;
+use crate::render::backend::GpuBackend;
 use crate::render::filter::FilterKind;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DisplaySettings {
     pub filter: FilterKind,
     pub adjust: PictureAdjust,
+    /// `None` in files saved before the backend option existed; the
+    /// config's `[display] backend` applies then.
+    pub backend: Option<GpuBackend>,
 }
 
 impl DisplaySettings {
@@ -39,15 +43,28 @@ impl DisplaySettings {
             .and_then(FilterKind::parse)
             .unwrap_or(FilterKind::None);
         let adjust = PictureAdjust::from_table(table.get("adjust").and_then(|v| v.as_table()));
-        Some(Self { filter, adjust })
+        let backend = table
+            .get("backend")
+            .and_then(|v| v.as_str())
+            .and_then(GpuBackend::parse);
+        Some(Self {
+            filter,
+            adjust,
+            backend,
+        })
     }
 
     pub fn to_toml(&self) -> String {
         let a = &self.adjust;
+        let backend = self
+            .backend
+            .map(|b| format!("backend = \"{}\"\n", b.key()))
+            .unwrap_or_default();
         format!(
             "# Written by shadowcast-player: toolbar display settings.\n\
              # Delete this file to fall back to shadowcast.toml's values.\n\
-             filter = \"{}\"\n\n\
+             filter = \"{}\"\n\
+             {}\n\
              [adjust]\n\
              brightness = {:.3}\n\
              contrast = {:.3}\n\
@@ -56,6 +73,7 @@ impl DisplaySettings {
              temperature = {:.3}\n\
              sharpen = {:.3}\n",
             self.filter.key(),
+            backend,
             a.brightness,
             a.contrast,
             a.saturation,
@@ -147,6 +165,7 @@ mod tests {
                 gamma: 1.2,
                 ..PictureAdjust::default()
             },
+            backend: Some(GpuBackend::Dx12),
         }
     }
 

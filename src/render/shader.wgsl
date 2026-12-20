@@ -173,8 +173,9 @@ fn crt(in: VertexOutput) -> vec3<f32> {
         if (u.mask_type == 1u) {
             idx = (px.x + (px.y % 2u) * 2u) % 3u;
         }
-        var m = vec3<f32>(0.0);
-        m[idx] = 1.0;
+        // Not `m[idx] = 1.0`: DirectX 12's FXC compiler rejects writes to a
+        // vector component picked at runtime.
+        let m = select(vec3<f32>(0.0), vec3<f32>(1.0), vec3<u32>(0u, 1u, 2u) == vec3<u32>(idx));
         let mask = mix(vec3<f32>(1.0), m, u.mask_strength);
         // One of three channels is lit: compensate the average loss.
         col = col * mask / (1.0 - u.mask_strength * 2.0 / 3.0);

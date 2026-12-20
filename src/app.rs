@@ -26,6 +26,7 @@ use crate::plugin::PluginHost;
 use crate::record::encoder::{Encoder, EncoderConfig, FfmpegEncoder};
 use crate::record::screenshot::take_screenshot;
 use crate::render::adjust::PictureAdjust;
+use crate::render::backend::GpuBackend;
 use crate::render::display::DisplayRenderer;
 use crate::render::filter::FilterConfig;
 use crate::render::overlay::Toolbar;
@@ -149,12 +150,16 @@ impl App {
             toolbar.filter = kind;
         }
         toolbar.adjust = PictureAdjust::from_table(config.adjust.as_ref());
+        toolbar.backend = GpuBackend::from_table(config.display.as_ref()).unwrap_or_default();
         // Settings saved from the toolbar last time win over the config.
         let settings_path = DisplaySettings::default_path();
         let saved = DisplaySettings::load(&settings_path);
         if let Some(s) = saved {
             toolbar.filter = s.filter;
             toolbar.adjust = s.adjust;
+            if let Some(b) = s.backend {
+                toolbar.backend = b;
+            }
         }
         let settings_saver = SettingsSaver::new(settings_path, saved);
         if framegen_config.enabled {
@@ -207,6 +212,15 @@ impl App {
             wake_lock_failed: false,
             #[cfg(target_os = "android")]
             wake_lock_active: false,
+        }
+    }
+
+    /// The toolbar settings saved between runs.
+    fn display_settings(&self) -> DisplaySettings {
+        DisplaySettings {
+            filter: self.toolbar.filter,
+            adjust: self.toolbar.adjust,
+            backend: Some(self.toolbar.backend),
         }
     }
 
@@ -580,15 +594,47 @@ impl App {
             }
         };
 
-        let renderer = match pollster::block_on(DisplayRenderer::new(window.clone())) {
-            Ok(r) => r,
-            Err(e) => {
-                log::error!("Failed to create renderer: {}", e);
-                event_loop.exit();
-                return false;
-            }
+        let Some(renderer) = self.create_renderer(&window) else {
+            event_loop.exit();
+            return false;
         };
+        self.install_renderer(&window, renderer);
+        window.set_visible(true);
+        window.request_redraw();
+        self.window = Some(window);
+        true
+    }
 
+    /// Creates a renderer using the toolbar's backend, falling back to
+    /// wgpu's automatic choice if that backend isn't available.
+    fn create_renderer(&mut self, window: &Arc<Window>) -> Option<DisplayRenderer> {
+        let backend = self.toolbar.backend;
+        match pollster::block_on(DisplayRenderer::new(window.clone(), backend)) {
+            Ok(r) => return Some(r),
+            Err(e) if backend != GpuBackend::Auto => {
+                log::warn!(
+                    "{} renderer failed ({:#}); falling back to Auto",
+                    backend.label(),
+                    e
+                );
+                self.toolbar.backend = GpuBackend::Auto;
+            }
+            Err(e) => {
+                log::error!("Failed to create renderer: {:#}", e);
+                return None;
+            }
+        }
+        match pollster::block_on(DisplayRenderer::new(window.clone(), GpuBackend::Auto)) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                log::error!("Failed to create renderer: {:#}", e);
+                None
+            }
+        }
+    }
+
+    /// Installs `renderer` with a fresh egui context and egui renderer for it.
+    fn install_renderer(&mut self, window: &Arc<Window>, renderer: DisplayRenderer) {
         // Recreate the egui context together with the egui renderer: texture
         // deltas are incremental per-context, so a fresh renderer paired with
         // a context that already drained its font-atlas delta would never
@@ -598,7 +644,7 @@ impl App {
         let egui_state = egui_winit::State::new(
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,
-            &window,
+            window,
             None,
             None,
             None,
@@ -611,10 +657,32 @@ impl App {
         self.egui_renderer = Some(egui_renderer);
         self.renderer = Some(renderer);
         self.apply_filter();
-        window.set_visible(true);
-        window.request_redraw();
-        self.window = Some(window);
-        true
+    }
+
+    /// Rebuilds the renderer on the toolbar's newly chosen backend, keeping
+    /// the window. The old surface and device are dropped first: a window
+    /// can only present through one swapchain at a time.
+    fn switch_backend(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        self.egui_renderer = None;
+        self.egui_state = None;
+        self.renderer = None;
+        let Some(mut renderer) = self.create_renderer(&window) else {
+            return;
+        };
+        // Show the last frame straight away rather than black until the
+        // next one arrives.
+        if let Some(data) = &self.last_frame_data {
+            renderer.upload_frame(
+                data,
+                self.last_frame_width,
+                self.last_frame_height,
+                self.last_frame_format,
+            );
+        }
+        self.install_renderer(&window, renderer);
     }
 
     /// One-time app session setup: device discovery, video/audio capture,
@@ -872,6 +940,18 @@ impl ApplicationHandler for App {
                 // here until a swapchain image is free; fetching the video
                 // frame before this wait would leave it up to one refresh
                 // stale by the time it is drawn.
+                if self.toolbar.backend_changed {
+                    self.toolbar.backend_changed = false;
+                    self.switch_backend();
+                    self.settings_saver
+                        .update(self.display_settings(), Instant::now());
+                    if self.renderer.is_none() {
+                        log::error!("No renderer after switching backend; exiting");
+                        event_loop.exit();
+                        return;
+                    }
+                }
+
                 let output = match self.renderer.as_ref().unwrap().acquire() {
                     Ok(o) => o,
                     Err(e) => {
@@ -1064,13 +1144,7 @@ impl ApplicationHandler for App {
                     self.toolbar.filter_changed = false;
                     self.toolbar.adjust_changed = false;
                     self.apply_filter();
-                    self.settings_saver.update(
-                        DisplaySettings {
-                            filter: self.toolbar.filter,
-                            adjust: self.toolbar.adjust,
-                        },
-                        now,
-                    );
+                    self.settings_saver.update(self.display_settings(), now);
                 }
                 self.settings_saver.tick(now);
 
@@ -1181,6 +1255,7 @@ impl ApplicationHandler for App {
                     let stats_enabled = self.stats_enabled;
                     let stats_snapshot = self.last_stats_snapshot;
                     let framegen_stats = self.framegen.as_ref().map(|f| f.stats());
+                    let backend_info = renderer.backend_info.clone();
                     let raw_input = egui_state.take_egui_input(window);
                     let full_output = self.egui_ctx.run(raw_input, |ctx| {
                         if !source_connected {
@@ -1209,7 +1284,12 @@ impl ApplicationHandler for App {
                         }
                         self.toolbar.ui(ctx, &self.formats);
                         if stats_enabled {
-                            draw_stats_overlay(ctx, stats_snapshot, framegen_stats.clone());
+                            draw_stats_overlay(
+                                ctx,
+                                stats_snapshot,
+                                framegen_stats.clone(),
+                                &backend_info,
+                            );
                         }
                     });
                     egui_state.handle_platform_output(window, full_output.platform_output);
@@ -1300,6 +1380,7 @@ fn draw_stats_overlay(
     ctx: &egui::Context,
     snapshot: Option<StatsSnapshot>,
     framegen: Option<FrameGenStats>,
+    backend_info: &str,
 ) {
     egui::Area::new(egui::Id::new("frame_stats_overlay"))
         .anchor(egui::Align2::LEFT_TOP, egui::vec2(8.0, 8.0))
@@ -1317,6 +1398,7 @@ fn draw_stats_overlay(
                             .size(12.0)
                             .color(egui::Color32::from_gray(220))
                     };
+                    ui.label(label(format!("renderer {}", backend_info)));
                     match snapshot {
                         None => {
                             ui.label(label("frame stats: collecting…".to_string()));
