@@ -4,6 +4,8 @@ use std::path::PathBuf;
 #[derive(Debug, Default)]
 pub struct AppConfig {
     pub plugins: HashMap<String, PluginEntry>,
+    /// The raw `[framegen]` section, parsed by `crate::framegen`.
+    pub framegen: Option<toml::Table>,
 }
 
 #[derive(Debug)]
@@ -14,8 +16,11 @@ pub struct PluginEntry {
 
 impl AppConfig {
     pub fn load() -> Self {
-        let path = Self::config_path();
-        match std::fs::read_to_string(&path) {
+        Self::load_from(&Self::config_path())
+    }
+
+    fn load_from(path: &std::path::Path) -> Self {
+        match std::fs::read_to_string(path) {
             Ok(contents) => Self::parse(&contents),
             Err(_) => {
                 log::debug!("No config file at {:?}, using defaults", path);
@@ -58,7 +63,9 @@ impl AppConfig {
             }
         }
 
-        AppConfig { plugins }
+        let framegen = table.get("framegen").and_then(|v| v.as_table()).cloned();
+
+        AppConfig { plugins, framegen }
     }
 
     fn config_path() -> PathBuf {
@@ -154,7 +161,11 @@ enabled = true
 
     #[test]
     fn load_missing_file_returns_default() {
-        let config = AppConfig::load();
+        // An explicit missing path: the real config file may exist on a
+        // developer machine.
+        let path = std::env::temp_dir().join("shadowcast-player-no-such-config.toml");
+        let config = AppConfig::load_from(&path);
         assert!(config.plugins.is_empty());
+        assert!(config.framegen.is_none());
     }
 }

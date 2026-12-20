@@ -3,6 +3,7 @@ pub mod android;
 pub mod app;
 pub mod capture;
 pub mod config;
+pub mod framegen;
 pub mod plugin;
 pub mod record;
 pub mod render;

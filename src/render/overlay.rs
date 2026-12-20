@@ -20,6 +20,11 @@ pub struct Toolbar {
     pub format_changed: bool,
     pub scale_mode: ScaleMode,
     pub scale_mode_changed: bool,
+    /// Frame generation multiplier; 0 means off.
+    pub framegen_multiplier: u32,
+    pub framegen_changed: bool,
+    /// Why frame generation stopped, shown as a hover tooltip.
+    pub framegen_error: Option<String>,
 }
 
 impl Default for Toolbar {
@@ -44,6 +49,9 @@ impl Toolbar {
             format_changed: false,
             scale_mode: ScaleMode::Fit,
             scale_mode_changed: false,
+            framegen_multiplier: 0,
+            framegen_changed: false,
+            framegen_error: None,
         }
     }
 
@@ -155,6 +163,43 @@ impl Toolbar {
                                     });
                                 if self.scale_mode != old_mode {
                                     self.scale_mode_changed = true;
+                                    self.last_mouse_over = Some(Instant::now());
+                                }
+
+                                ui.separator();
+
+                                // Frame generation
+                                let fg_label = |m: u32| {
+                                    if m == 0 {
+                                        "Frame gen: Off".to_string()
+                                    } else {
+                                        format!("Frame gen: {}×", m)
+                                    }
+                                };
+                                let old_fg = self.framegen_multiplier;
+                                let combo = egui::ComboBox::from_id_salt("framegen")
+                                    .selected_text(fg_label(self.framegen_multiplier))
+                                    .show_ui(ui, |ui| {
+                                        for m in
+                                            std::iter::once(0).chain(crate::framegen::MULTIPLIERS)
+                                        {
+                                            ui.selectable_value(
+                                                &mut self.framegen_multiplier,
+                                                m,
+                                                fg_label(m),
+                                            );
+                                        }
+                                    });
+                                let tooltip = match &self.framegen_error {
+                                    Some(e) => format!("Frame generation stopped: {}", e),
+                                    None => "Inserts generated frames between captured ones. \
+                                             Adds latency."
+                                        .to_string(),
+                                };
+                                combo.response.on_hover_text(tooltip);
+                                if self.framegen_multiplier != old_fg {
+                                    self.framegen_changed = true;
+                                    self.framegen_error = None;
                                     self.last_mouse_over = Some(Instant::now());
                                 }
 

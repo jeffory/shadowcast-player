@@ -7,14 +7,20 @@
 //! the newest, so [`LatestFrameReceiver`] simply discards anything older than
 //! what it last returned instead of reordering.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError, TrySendError};
 
-use crate::capture::format::{mjpeg_to_rgba, yuyv_to_rgba, CaptureFormat, PixelFormat};
+use crate::capture::format::{
+    mjpeg_to_rgba, yuyv_to_rgba, CaptureFormat, Frame, FramePixelFormat, PixelFormat,
+};
+use crate::capture::video::FrameTap;
+
+/// Shared, swappable tap: the owner can install or clear it while decoders run.
+pub type TapSlot = Arc<Mutex<Option<FrameTap>>>;
 use crate::stats::FrameStats;
 
 /// Most decoder threads to run. Four covers 4K60 with headroom on the
@@ -25,7 +31,7 @@ const MAX_DECODER_THREADS: usize = 4;
 pub struct DecodedFrame {
     /// Capture order; higher is newer.
     pub seq: u64,
-    pub data: Vec<u8>,
+    pub data: Arc<Vec<u8>>,
     pub width: u32,
     pub height: u32,
     /// When the raw sample came off the device (before decode).
@@ -58,10 +64,12 @@ fn decoder_thread_count() -> usize {
 impl DecodePool {
     /// Starts the decoder threads. Decoded frames go to `out`; once the pool
     /// is dropped every sender is gone and the receiver sees a disconnect.
+    /// Each decoded frame is also handed to the tap in `tap`, if one is set.
     pub fn new(
         format: &CaptureFormat,
         out: Sender<DecodedFrame>,
         stats: Arc<FrameStats>,
+        tap: TapSlot,
     ) -> Result<Self> {
         let count = decoder_thread_count();
         // One waiting job per thread: enough to absorb arrival jitter, small
@@ -74,9 +82,10 @@ impl DecodePool {
             let out = out.clone();
             let format = format.clone();
             let stats = Arc::clone(&stats);
+            let tap = Arc::clone(&tap);
             let thread = std::thread::Builder::new()
                 .name(format!("frame-decode-{i}"))
-                .spawn(move || decode_loop(rx, out, format, stats))
+                .spawn(move || decode_loop(rx, out, format, stats, tap))
                 .context("Failed to spawn frame decode thread")?;
             threads.push(thread);
         }
@@ -124,6 +133,7 @@ fn decode_loop(
     out: Sender<DecodedFrame>,
     format: CaptureFormat,
     stats: Arc<FrameStats>,
+    tap: TapSlot,
 ) {
     for job in jobs.iter() {
         let (data, width, height) = match format.pixel_format {
@@ -142,6 +152,21 @@ fn decode_loop(
         };
 
         stats.inc_captured();
+        let data = Arc::new(data);
+
+        // Clone the callback out of the lock so a slow tap can't stall the
+        // owner swapping it.
+        let tap_fn = tap.lock().ok().and_then(|t| t.clone());
+        if let Some(tap_fn) = tap_fn {
+            tap_fn(Frame {
+                width,
+                height,
+                data: Arc::clone(&data),
+                pixel_format: FramePixelFormat::Rgba8,
+                timestamp: job.timestamp,
+            });
+        }
+
         match out.try_send(DecodedFrame {
             seq: job.seq,
             data,
@@ -218,7 +243,7 @@ mod tests {
     fn frame(seq: u64) -> DecodedFrame {
         DecodedFrame {
             seq,
-            data: Vec::new(),
+            data: Arc::new(Vec::new()),
             width: 1,
             height: 1,
             timestamp: Instant::now(),

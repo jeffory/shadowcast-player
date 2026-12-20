@@ -1,0 +1,13 @@
+[package]
+name = "shadowcast-framegen-maxine"
+version = "0.1.0"
+edition = "2021"
+description = "NVIDIA Maxine Video Frame Generation (VFG) backend for shadowcast-player"
+
+[dependencies]
+shadowcast-core = { path = "../../shadowcast-core" }
+log = "0.4"
+toml = "0.8"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+libloading = "0.8"

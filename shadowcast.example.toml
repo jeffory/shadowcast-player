@@ -19,3 +19,20 @@ enabled = true
 # [plugins.stream-output]
 # enabled = false
 # url = "rtmp://live.example.com/stream"
+
+# Frame generation: inserts generated frames between captured ones to raise
+# the displayed frame rate. Adds latency (roughly half a source frame plus
+# processing). Can also be switched on from the toolbar ("Frame gen").
+[framegen]
+enabled = false
+backend = "maxine"   # "maxine" (NVIDIA RTX 40/50, Windows) or "blend" (cross-fade, for testing)
+multiplier = 2       # 2, 3 or 4
+
+# NVIDIA Maxine Video Frame Generation. Needs the Maxine Video Effects SDK
+# (free NVIDIA Developer Program account) with the VFG feature installed:
+#   .\install_feature.ps1 -gpu 89 -features nvvfxvideoframegeneration
+[framegen.maxine]
+# Folder containing NVVideoEffects.dll. Defaults to %NV_VIDEO_EFFECTS_PATH%,
+# then %ProgramFiles%\NVIDIA Corporation\NVIDIA Video Effects.
+# sdk_dir = 'C:\path\to\VideoFX\bin'
+mode = "medium"      # low | medium | high (high is slow above 1080p)

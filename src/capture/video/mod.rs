@@ -1,6 +1,13 @@
 use anyhow::Result;
 
+use std::sync::Arc;
+
 use super::format::{CaptureFormat, Frame};
+
+/// Callback receiving every decoded frame as soon as it is ready, on the
+/// backend's decode thread(s). Must not block. Frames from parallel decoders
+/// can arrive slightly out of order.
+pub type FrameTap = Arc<dyn Fn(Frame) + Send + Sync>;
 
 /// Trait for video capture sources.
 pub trait VideoSource {
@@ -25,6 +32,15 @@ pub trait VideoSource {
 
     /// Stops the capture stream.
     fn stop(&mut self) -> Result<()>;
+
+    /// Installs (or with `None`, removes) a [`FrameTap`] that sees each frame
+    /// straight from the decoder, skipping the render loop's polling delay.
+    /// Frames still arrive via `try_next_frame` as well. Returns `false` if
+    /// the backend has no decode thread to tap; callers then forward frames
+    /// from `try_next_frame` themselves. Persists across stop/start.
+    fn set_frame_tap(&mut self, _tap: Option<FrameTap>) -> bool {
+        false
+    }
 }
 
 #[cfg(target_os = "linux")]
