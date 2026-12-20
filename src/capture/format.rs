@@ -14,7 +14,7 @@ pub fn yuyv_to_rgba(yuyv: &[u8], width: u32, height: u32) -> Vec<u8> {
     let pixel_count = (width * height) as usize;
     let mut rgba = Vec::with_capacity(pixel_count * 4);
 
-    for chunk in yuyv.chunks_exact(4) {
+    for chunk in yuyv.as_chunks::<4>().0 {
         let y0 = chunk[0] as f32;
         let u = chunk[1] as f32;
         let y1 = chunk[2] as f32;
