@@ -19,9 +19,8 @@ pub trait VideoSource {
     /// frame is available since the last call; callers should then re-use the
     /// previously uploaded frame rather than block.
     ///
-    /// Backends that do not have an internal capture thread / channel (V4L2,
-    /// Media Foundation) may block briefly inside this call and will always
-    /// return `Ok(Some(..))` on success.
+    /// All backends capture and decode on their own thread, so this never
+    /// blocks on the device.
     fn try_next_frame(&mut self) -> Result<Option<Frame>>;
 
     /// Stops the capture stream.

@@ -14,7 +14,7 @@ use v4l::video::Capture;
 use v4l::Device;
 
 use crate::capture::format::{
-    mjpeg_to_rgb, yuyv_to_rgb, CaptureFormat, Frame, FramePixelFormat, PixelFormat,
+    mjpeg_to_rgba, yuyv_to_rgba, CaptureFormat, Frame, FramePixelFormat, PixelFormat,
 };
 use crate::stats::FrameStats;
 
@@ -114,7 +114,7 @@ fn worker_loop(
         };
 
         let frame = match format.pixel_format {
-            PixelFormat::Mjpeg => match mjpeg_to_rgb(buf) {
+            PixelFormat::Mjpeg => match mjpeg_to_rgba(buf) {
                 Ok((data, width, height)) => RawFrame {
                     data,
                     width,
@@ -127,7 +127,7 @@ fn worker_loop(
                 }
             },
             PixelFormat::Yuyv => {
-                let data = yuyv_to_rgb(buf, format.width, format.height);
+                let data = yuyv_to_rgba(buf, format.width, format.height);
                 RawFrame {
                     data,
                     width: format.width,
@@ -304,7 +304,7 @@ impl VideoSource for V4l2Source {
             width: raw.width,
             height: raw.height,
             data: Arc::new(raw.data),
-            pixel_format: FramePixelFormat::Rgb8,
+            pixel_format: FramePixelFormat::Rgba8,
             timestamp: raw.timestamp,
         }))
     }

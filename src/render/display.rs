@@ -274,7 +274,7 @@ impl DisplayRenderer {
         // gamma) and produces a visually correct video image.
         let target_format = match format {
             FramePixelFormat::Bgra8 => wgpu::TextureFormat::Bgra8Unorm,
-            FramePixelFormat::Rgb8 => wgpu::TextureFormat::Rgba8Unorm,
+            FramePixelFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
         };
 
         if self.texture.is_none()
@@ -301,44 +301,18 @@ impl DisplayRenderer {
             depth_or_array_layers: 1,
         };
 
-        match format {
-            FramePixelFormat::Bgra8 => {
-                // Zero-copy upload: source and texture formats match.
-                self.queue.write_texture(
-                    copy,
-                    data,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(4 * width),
-                        rows_per_image: Some(height),
-                    },
-                    extent,
-                );
-            }
-            FramePixelFormat::Rgb8 => {
-                // wgpu has no 24-bit RGB surface format, so expand to RGBA on
-                // the CPU. This path is only hit on Linux/Windows where the
-                // source already went through an MJPEG/YUYV decode on the CPU.
-                let pixel_count = (width * height) as usize;
-                let mut rgba_data = Vec::with_capacity(pixel_count * 4);
-                for pixel in data.chunks_exact(3) {
-                    rgba_data.push(pixel[0]);
-                    rgba_data.push(pixel[1]);
-                    rgba_data.push(pixel[2]);
-                    rgba_data.push(255);
-                }
-                self.queue.write_texture(
-                    copy,
-                    &rgba_data,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(4 * width),
-                        rows_per_image: Some(height),
-                    },
-                    extent,
-                );
-            }
-        }
+        // Both formats are 4 bytes per pixel and match their texture format,
+        // so the frame uploads as-is with no CPU conversion.
+        self.queue.write_texture(
+            copy,
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * width),
+                rows_per_image: Some(height),
+            },
+            extent,
+        );
     }
 
     fn create_texture(&mut self, width: u32, height: u32, format: wgpu::TextureFormat) {

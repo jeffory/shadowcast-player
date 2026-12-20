@@ -1,4 +1,4 @@
-use shadowcast_player::capture::format::{mjpeg_to_rgb, yuyv_to_rgb, CaptureFormat, PixelFormat};
+use shadowcast_player::capture::format::{mjpeg_to_rgba, yuyv_to_rgba, CaptureFormat, PixelFormat};
 
 #[test]
 fn test_capture_format_display_1080p60() {
@@ -45,47 +45,47 @@ fn test_capture_format_display_non_standard() {
 }
 
 #[test]
-fn test_yuyv_to_rgb_single_macropixel() {
+fn test_yuyv_to_rgba_single_macropixel() {
     // YUYV macropixel: Y0=128, U=128, Y1=128, V=128 -> neutral gray
     let yuyv = vec![128, 128, 128, 128];
-    let rgb = yuyv_to_rgb(&yuyv, 2, 1);
-    assert_eq!(rgb.len(), 6); // 2 pixels * 3 bytes
-                              // Neutral gray: Y=128, U=128, V=128 -> R≈128, G≈128, B≈128
-    assert!((rgb[0] as i32 - 128).abs() < 3);
-    assert!((rgb[1] as i32 - 128).abs() < 3);
-    assert!((rgb[2] as i32 - 128).abs() < 3);
-    assert!((rgb[3] as i32 - 128).abs() < 3);
-    assert!((rgb[4] as i32 - 128).abs() < 3);
-    assert!((rgb[5] as i32 - 128).abs() < 3);
+    let rgba = yuyv_to_rgba(&yuyv, 2, 1);
+    assert_eq!(rgba.len(), 8); // 2 pixels * 4 bytes
+    for px in rgba.chunks_exact(4) {
+        // Neutral gray: R≈128, G≈128, B≈128, opaque
+        assert!((px[0] as i32 - 128).abs() < 3);
+        assert!((px[1] as i32 - 128).abs() < 3);
+        assert!((px[2] as i32 - 128).abs() < 3);
+        assert_eq!(px[3], 255);
+    }
 }
 
 #[test]
-fn test_yuyv_to_rgb_black() {
+fn test_yuyv_to_rgba_black() {
     let yuyv = vec![16, 128, 16, 128];
-    let rgb = yuyv_to_rgb(&yuyv, 2, 1);
+    let rgb = yuyv_to_rgba(&yuyv, 2, 1);
     assert!(rgb[0] < 10);
     assert!(rgb[1] < 10);
     assert!(rgb[2] < 10);
 }
 
 #[test]
-fn test_yuyv_to_rgb_white() {
+fn test_yuyv_to_rgba_white() {
     let yuyv = vec![235, 128, 235, 128];
-    let rgb = yuyv_to_rgb(&yuyv, 2, 1);
+    let rgb = yuyv_to_rgba(&yuyv, 2, 1);
     assert!(rgb[0] > 245);
     assert!(rgb[1] > 245);
     assert!(rgb[2] > 245);
 }
 
 #[test]
-fn test_yuyv_to_rgb_output_size() {
+fn test_yuyv_to_rgba_output_size() {
     let yuyv = vec![128u8; 16];
-    let rgb = yuyv_to_rgb(&yuyv, 4, 2);
-    assert_eq!(rgb.len(), 24);
+    let rgba = yuyv_to_rgba(&yuyv, 4, 2);
+    assert_eq!(rgba.len(), 32);
 }
 
 #[test]
-fn test_mjpeg_to_rgb_valid_jpeg() {
+fn test_mjpeg_to_rgba_valid_jpeg() {
     use image::{Rgb, RgbImage};
     use std::io::Cursor;
 
@@ -97,18 +97,19 @@ fn test_mjpeg_to_rgb_valid_jpeg() {
     let mut cursor = Cursor::new(&mut jpeg_buf);
     img.write_to(&mut cursor, image::ImageFormat::Jpeg).unwrap();
 
-    let result = mjpeg_to_rgb(&jpeg_buf);
+    let result = mjpeg_to_rgba(&jpeg_buf);
     assert!(result.is_ok());
     let (rgb, width, height) = result.unwrap();
     assert_eq!(width, 4);
     assert_eq!(height, 4);
-    assert_eq!(rgb.len(), 4 * 4 * 3);
+    assert_eq!(rgb.len(), 4 * 4 * 4);
     assert!(rgb[0] > 200); // R channel should be close to 255
+    assert_eq!(rgb[3], 255); // opaque alpha
 }
 
 #[test]
-fn test_mjpeg_to_rgb_invalid_data() {
+fn test_mjpeg_to_rgba_invalid_data() {
     let garbage = vec![0u8; 100];
-    let result = mjpeg_to_rgb(&garbage);
+    let result = mjpeg_to_rgba(&garbage);
     assert!(result.is_err());
 }

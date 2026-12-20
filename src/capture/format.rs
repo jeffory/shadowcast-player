@@ -1,16 +1,18 @@
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Instant;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
 // Re-export shared types from shadowcast-core
 pub use shadowcast_core::{CaptureFormat, PixelFormat};
 
-/// Convert YUYV (4:2:2) buffer to RGB24.
+/// Convert YUYV (4:2:2) buffer to RGBA (alpha = 255).
 /// Uses BT.601 studio-range conversion.
-pub fn yuyv_to_rgb(yuyv: &[u8], width: u32, height: u32) -> Vec<u8> {
+pub fn yuyv_to_rgba(yuyv: &[u8], width: u32, height: u32) -> Vec<u8> {
     let pixel_count = (width * height) as usize;
-    let mut rgb = Vec::with_capacity(pixel_count * 3);
+    let mut rgba = Vec::with_capacity(pixel_count * 4);
 
     for chunk in yuyv.chunks_exact(4) {
         let y0 = chunk[0] as f32;
@@ -27,34 +29,33 @@ pub fn yuyv_to_rgb(yuyv: &[u8], width: u32, height: u32) -> Vec<u8> {
             let g = (1.164 * c - 0.392 * d - 0.813 * e).clamp(0.0, 255.0) as u8;
             let b = (1.164 * c + 2.017 * d).clamp(0.0, 255.0) as u8;
 
-            rgb.push(r);
-            rgb.push(g);
-            rgb.push(b);
+            rgba.extend_from_slice(&[r, g, b, 255]);
         }
     }
 
-    rgb
+    rgba
 }
 
 /// Layout of pixel data in `Frame.data`.
 ///
 /// The native macOS path keeps BGRA end-to-end so the GPU can do the channel
 /// swizzle via the texture format (wgpu's `Bgra8UnormSrgb`). Linux and Windows
-/// still decode MJPEG/YUYV to RGB24 on the CPU.
+/// decode MJPEG/YUYV on the CPU straight to RGBA, which uploads to the GPU
+/// as-is (wgpu has no 24-bit format, so RGB would need a per-frame expansion).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FramePixelFormat {
     /// 4 bytes per pixel, order B, G, R, A. Produced by AVFoundation.
     Bgra8,
-    /// 3 bytes per pixel, order R, G, B. Produced by the v4l2 and Media
-    /// Foundation backends after MJPEG/YUYV decode.
-    Rgb8,
+    /// 4 bytes per pixel, order R, G, B, A (A = 255). Produced by the v4l2
+    /// and Media Foundation backends after MJPEG/YUYV decode.
+    Rgba8,
 }
 
 impl FramePixelFormat {
     pub fn bytes_per_pixel(self) -> usize {
         match self {
             FramePixelFormat::Bgra8 => 4,
-            FramePixelFormat::Rgb8 => 3,
+            FramePixelFormat::Rgba8 => 4,
         }
     }
 }
@@ -70,10 +71,10 @@ pub struct Frame {
     pub timestamp: Instant,
 }
 
-/// Decode an MJPEG frame (JPEG buffer) to RGB24.
-pub fn mjpeg_to_rgb(jpeg_data: &[u8]) -> anyhow::Result<(Vec<u8>, u32, u32)> {
-    let cursor = Cursor::new(jpeg_data);
-    let mut decoder = JpegDecoder::new(cursor);
+/// Decode an MJPEG frame (JPEG buffer) to RGBA (alpha = 255).
+pub fn mjpeg_to_rgba(jpeg_data: &[u8]) -> anyhow::Result<(Vec<u8>, u32, u32)> {
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = JpegDecoder::new_with_options(Cursor::new(jpeg_data), options);
     decoder
         .decode_headers()
         .map_err(|e| anyhow::anyhow!("JPEG header error: {:?}", e))?;
