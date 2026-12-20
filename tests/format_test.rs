@@ -50,7 +50,7 @@ fn test_yuyv_to_rgba_single_macropixel() {
     let yuyv = vec![128, 128, 128, 128];
     let rgba = yuyv_to_rgba(&yuyv, 2, 1);
     assert_eq!(rgba.len(), 8); // 2 pixels * 4 bytes
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         // Neutral gray: R≈128, G≈128, B≈128, opaque
         assert!((px[0] as i32 - 128).abs() < 3);
         assert!((px[1] as i32 - 128).abs() < 3);
