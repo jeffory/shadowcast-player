@@ -36,7 +36,7 @@ example-logger = ["dep:shadowcast-plugin-logger"]
 # recording (see docs/superpowers/specs/2026-07-09-android-support-design.md)
 # and uses KEEP_SCREEN_ON window flags instead of keepawake.
 [target.'cfg(not(target_os = "android"))'.dependencies]
-ffmpeg-next = { version = "8", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"] }
+ffmpeg-next = { version = "9", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"] }
 keepawake = "0.6.0"
 
 [target.'cfg(target_os = "android")'.dependencies]
