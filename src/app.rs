@@ -868,6 +868,18 @@ impl ApplicationHandler for App {
                     return;
                 }
 
+                // 0. Wait for the display first. With vsync the redraw blocks
+                // here until a swapchain image is free; fetching the video
+                // frame before this wait would leave it up to one refresh
+                // stale by the time it is drawn.
+                let output = match self.renderer.as_ref().unwrap().acquire() {
+                    Ok(o) => o,
+                    Err(e) => {
+                        log::error!("Render error: {}", e);
+                        return;
+                    }
+                };
+
                 let frame_start = Instant::now();
 
                 // 1. Get next video frame, or try to reconnect
@@ -1150,13 +1162,7 @@ impl ApplicationHandler for App {
                     return;
                 };
 
-                let (output, mut encoder) = match renderer.render_frame() {
-                    Ok(r) => r,
-                    Err(e) => {
-                        log::error!("Render error: {}", e);
-                        return;
-                    }
-                };
+                let mut encoder = renderer.render_frame(&output);
 
                 // Decide whether egui has anything to draw this frame.
                 // When the source is connected and neither the toolbar nor the

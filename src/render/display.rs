@@ -481,8 +481,24 @@ impl DisplayRenderer {
             .write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[u]));
     }
 
-    pub fn render_frame(&self) -> Result<(wgpu::SurfaceTexture, wgpu::CommandEncoder)> {
-        let output = self.surface.get_current_texture()?;
+    /// Waits for the next swapchain image. With vsync this is where a redraw
+    /// blocks until the display is ready, so take the newest video frame
+    /// *after* this returns: a frame fetched before the wait would be up to
+    /// one refresh old by the time it is drawn. Reconfigures and retries once
+    /// if the surface went stale (e.g. after a mode change).
+    pub fn acquire(&self) -> Result<wgpu::SurfaceTexture> {
+        let output = match self.surface.get_current_texture() {
+            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
+                self.surface.configure(&self.device, &self.surface_config);
+                self.surface.get_current_texture()
+            }
+            r => r,
+        };
+        Ok(output?)
+    }
+
+    /// Records the video pass into `output` (from [`Self::acquire`]).
+    pub fn render_frame(&self, output: &wgpu::SurfaceTexture) -> wgpu::CommandEncoder {
         let view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -517,7 +533,7 @@ impl DisplayRenderer {
             }
         }
 
-        Ok((output, encoder))
+        encoder
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
