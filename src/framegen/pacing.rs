@@ -23,12 +23,21 @@ const WORK_SIGMAS: f64 = 2.0;
 /// Smoothing factor for the running estimates (higher reacts faster).
 const EMA_ALPHA: f64 = 0.1;
 
+/// Consecutive out-of-range intervals after which the source is taken to
+/// have changed rate (e.g. 30 -> 120 fps at the same size) rather than
+/// stalled: the estimate restarts from their mean. A single stall or a
+/// burst of a few never reaches this many in a row.
+const RATE_CHANGE_RUN: u32 = 8;
+
 #[derive(Debug, Default)]
 pub struct Pacer {
     period_s: Option<f64>,
     work_s: Option<f64>,
     /// Exponentially weighted variance of `work`, in s².
     work_var: f64,
+    /// Consecutive intervals rejected as outliers, and their sum in s.
+    outlier_run: u32,
+    outlier_sum_s: f64,
 }
 
 fn ema(current: Option<f64>, sample: f64) -> f64 {
@@ -42,16 +51,28 @@ impl Pacer {
     /// Feeds the capture interval between two consecutive real frames.
     /// Outliers (a hiccup or a pause) are ignored so one stall doesn't shift
     /// the whole schedule.
+    /// A sustained run of out-of-range intervals is a rate change, not a
+    /// stall, and replaces the estimate.
     pub fn observe_period(&mut self, interval: Duration) {
         let s = interval.as_secs_f64();
+        if !(s > 0.0 && s < 0.5) {
+            return;
+        }
         if let Some(p) = self.period_s {
             if s > p * 3.0 || s < p / 3.0 {
+                self.outlier_run += 1;
+                self.outlier_sum_s += s;
+                if self.outlier_run >= RATE_CHANGE_RUN {
+                    self.period_s = Some(self.outlier_sum_s / self.outlier_run as f64);
+                    self.outlier_run = 0;
+                    self.outlier_sum_s = 0.0;
+                }
                 return;
             }
         }
-        if s > 0.0 && s < 0.5 {
-            self.period_s = Some(ema(self.period_s, s));
-        }
+        self.outlier_run = 0;
+        self.outlier_sum_s = 0.0;
+        self.period_s = Some(ema(self.period_s, s));
     }
 
     /// Feeds the time from a real frame's capture until all frames generated
@@ -163,6 +184,45 @@ mod tests {
         // Same mean (13 ms), but ±3 ms jitter must add roughly 2σ = 6 ms.
         let extra = (jittery - steady).as_secs_f64() * 1000.0;
         assert!((5.0..7.0).contains(&extra), "extra budget {extra} ms");
+    }
+
+    #[test]
+    fn sustained_faster_rate_is_adopted() {
+        // 30 fps -> 120 fps on the same resolution: every new interval is
+        // far below a third of the old estimate.
+        let mut p = Pacer::default();
+        for _ in 0..50 {
+            p.observe_period(ms(33.3));
+        }
+        for _ in 0..20 {
+            p.observe_period(ms(8.3));
+        }
+        let period = p.period().unwrap().as_secs_f64() * 1000.0;
+        assert!((period - 8.3).abs() < 0.5, "period stuck at {period} ms");
+    }
+
+    #[test]
+    fn sustained_slower_rate_is_adopted() {
+        let mut p = Pacer::default();
+        for _ in 0..50 {
+            p.observe_period(ms(8.3));
+        }
+        for _ in 0..20 {
+            p.observe_period(ms(33.3));
+        }
+        let period = p.period().unwrap().as_secs_f64() * 1000.0;
+        assert!((period - 33.3).abs() < 1.0, "period stuck at {period} ms");
+    }
+
+    #[test]
+    fn scattered_outliers_still_ignored() {
+        let mut p = Pacer::default();
+        p.observe_period(ms(16.0));
+        for _ in 0..20 {
+            p.observe_period(ms(200.0));
+            p.observe_period(ms(16.0));
+        }
+        approx(p.period().unwrap(), 16.0);
     }
 
     #[test]
