@@ -60,7 +60,8 @@ filter = "none"
 # processing). Can also be switched on from the toolbar ("Frame gen").
 [framegen]
 enabled = false
-backend = "maxine"   # "maxine" (NVIDIA RTX 40/50, Windows) or "blend" (cross-fade, for testing)
+# backend = "maxine" # "maxine" (NVIDIA RTX 40/50, Windows only) or "blend" (cross-fade).
+                     # Defaults to maxine on Windows, blend elsewhere.
 multiplier = 2       # 2, 3 or 4
 
 # NVIDIA Maxine Video Frame Generation. Needs the Maxine Video Effects SDK

@@ -24,13 +24,14 @@ use pacing::Pacer;
 /// Multipliers offered in the UI. Backends may support a subset.
 pub const MULTIPLIERS: [u32; 3] = [2, 3, 4];
 
-/// Backend names compiled into this build; the first is the default.
+/// Backend names usable in this build; the first is the default. Maxine is
+/// Windows-only, so elsewhere it is left out and blend is the default.
 pub fn available_backends() -> &'static [&'static str] {
-    #[cfg(feature = "framegen-maxine")]
+    #[cfg(all(feature = "framegen-maxine", windows))]
     {
         &["maxine", "blend"]
     }
-    #[cfg(not(feature = "framegen-maxine"))]
+    #[cfg(not(all(feature = "framegen-maxine", windows)))]
     {
         &["blend"]
     }
@@ -375,6 +376,9 @@ fn worker(
                 return fail(shared, format!("{} setup failed: {}", backend_name, e));
             }
             backend.reset();
+            // A new size is a new stream: its rate and per-frame cost differ,
+            // so start the timing estimates over.
+            pacer = Pacer::default();
             prev = None;
             size = Some((input.width, input.height));
         }
@@ -469,6 +473,18 @@ fn real_frame(input: &Input) -> ShownFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_backend_runs_on_this_platform() {
+        let config = FrameGenConfig::from_table(None);
+        if cfg!(windows) {
+            assert_eq!(config.backend, available_backends()[0]);
+        } else {
+            // Maxine is Windows-only; defaulting to it elsewhere fails on enable.
+            assert_eq!(config.backend, "blend");
+            assert!(!available_backends().contains(&"maxine"));
+        }
+    }
 
     #[test]
     fn config_defaults_and_backend_table() {
