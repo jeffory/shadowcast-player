@@ -145,7 +145,7 @@ impl App {
             last_frame_data: None,
             last_frame_width: 0,
             last_frame_height: 0,
-            last_frame_format: FramePixelFormat::Rgb8,
+            last_frame_format: FramePixelFormat::Rgba8,
             source_error_count: 0,
             no_frame_count: 0,
             source_connected: false,

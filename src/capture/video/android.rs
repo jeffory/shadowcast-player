@@ -8,7 +8,7 @@ use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError, TrySendError};
 use super::uvc_ffi as ffi;
 use super::VideoSource;
 use crate::capture::format::{
-    mjpeg_to_rgb, yuyv_to_rgb, CaptureFormat, Frame, FramePixelFormat, PixelFormat,
+    mjpeg_to_rgba, yuyv_to_rgba, CaptureFormat, Frame, FramePixelFormat, PixelFormat,
 };
 use crate::stats::FrameStats;
 
@@ -243,8 +243,8 @@ impl VideoSource for UvcSource {
             return Ok(None);
         };
 
-        let (rgb, width, height) = if raw.is_mjpeg {
-            mjpeg_to_rgb(&raw.data).context("MJPEG decode failed")?
+        let (rgba, width, height) = if raw.is_mjpeg {
+            mjpeg_to_rgba(&raw.data).context("MJPEG decode failed")?
         } else {
             let expected = (raw.width as usize) * (raw.height as usize) * 2;
             if raw.data.len() < expected {
@@ -255,7 +255,7 @@ impl VideoSource for UvcSource {
                 );
             }
             (
-                yuyv_to_rgb(&raw.data, raw.width, raw.height),
+                yuyv_to_rgba(&raw.data, raw.width, raw.height),
                 raw.width,
                 raw.height,
             )
@@ -264,8 +264,8 @@ impl VideoSource for UvcSource {
         Ok(Some(Frame {
             width,
             height,
-            data: Arc::new(rgb),
-            pixel_format: FramePixelFormat::Rgb8,
+            data: Arc::new(rgba),
+            pixel_format: FramePixelFormat::Rgba8,
             timestamp: raw.timestamp,
         }))
     }

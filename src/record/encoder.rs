@@ -257,7 +257,7 @@ fn encode_loop(
 
     // --- Scaler for source pixel format -> YUV420P ---
     let (src_pixel, src_bpp) = match config.input_format {
-        FramePixelFormat::Rgb8 => (format::Pixel::RGB24, 3usize),
+        FramePixelFormat::Rgba8 => (format::Pixel::RGBA, 4usize),
         FramePixelFormat::Bgra8 => (format::Pixel::BGRA, 4usize),
     };
     let mut scaler = sws::Context::get(

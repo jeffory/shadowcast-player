@@ -1,4 +1,6 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -10,12 +12,15 @@ use windows::Win32::Media::MediaFoundation::{
     MFStartup, MFSTARTUP_NOSOCKET, MF_API_VERSION, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_READWRITE_DISABLE_CONVERTERS, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_READWRITE_DISABLE_CONVERTERS, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
+use crate::capture::decode::{decoded_channel, DecodePool, DecodedFrame, LatestFrameReceiver};
 use crate::capture::format::{CaptureFormat, Frame, FramePixelFormat, PixelFormat};
 use crate::stats::FrameStats;
+use crossbeam_channel::Sender;
 
 use super::VideoSource;
 
@@ -25,11 +30,136 @@ const MF_VIDEO_FORMAT_MJPG: GUID = GUID::from_u128(0x47504a4d_0000_0010_8000_00a
 const MF_VIDEO_FORMAT_YUY2: GUID = GUID::from_u128(0x32595559_0000_0010_8000_00aa00389b71);
 
 /// Media Foundation capture backend for Windows.
+///
+/// `ReadSample` (blocking) runs on a dedicated capture thread, which hands each
+/// raw sample to a pool of decoder threads (see `capture::decode`), so the
+/// render loop never waits on the device or on CPU decode and several frames
+/// decode at once — required for 4K60 and 1440p120. The render thread takes
+/// the newest decoded RGBA frame (drain-to-latest).
 pub struct MediaFoundationSource {
     reader: IMFSourceReader,
     current_format: Option<CaptureFormat>,
-    _com_initialized: ComGuard,
     stats: Arc<FrameStats>,
+    worker: Option<WorkerHandle>,
+    // Must be dropped last: it calls MFShutdown. `Drop for MediaFoundationSource`
+    // joins the worker before any field is dropped.
+    _com_initialized: ComGuard,
+}
+
+struct WorkerHandle {
+    thread: Option<JoinHandle<()>>,
+    stop_flag: Arc<AtomicBool>,
+    frames: LatestFrameReceiver,
+}
+
+/// Lets the source reader move to the worker thread.
+///
+/// SAFETY: Media Foundation source readers are free-threaded (they aggregate
+/// the free-threaded marshaler), so the interface pointer may be used from any
+/// thread that has COM initialized. The render thread never touches the reader
+/// while the worker owns the stream: `set_format` refuses while running, and
+/// `stop` only calls `Flush`, which is documented as callable concurrently.
+struct SendReader(IMFSourceReader);
+unsafe impl Send for SendReader {}
+
+impl MediaFoundationSource {
+    fn shutdown_worker(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            worker.stop_flag.store(true, Ordering::SeqCst);
+            // Unblock a pending ReadSample so the worker can see the stop flag.
+            unsafe {
+                self.reader
+                    .Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
+                    .ok();
+            }
+            if let Some(t) = worker.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
+impl Drop for MediaFoundationSource {
+    fn drop(&mut self) {
+        self.shutdown_worker();
+    }
+}
+
+fn worker_loop(
+    reader: SendReader,
+    format: CaptureFormat,
+    sender: Sender<DecodedFrame>,
+    stop_flag: Arc<AtomicBool>,
+    stats: Arc<FrameStats>,
+) {
+    // Media Foundation calls need COM on this thread. MTA is correct for a
+    // worker; S_OK/S_FALSE mean we own an init and must balance it.
+    let owns_com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).0 } >= 0;
+
+    match DecodePool::new(&format, sender, stats) {
+        Ok(mut pool) => read_loop(&reader.0, &mut pool, &stop_flag),
+        Err(e) => log::error!("mediafoundation worker: {:#}", e),
+    }
+    // The pool is dropped above, joining its decoder threads; the render side
+    // then sees the frame channel disconnect if capture ended on an error.
+
+    // Release the reader reference before tearing down COM on this thread.
+    drop(reader);
+    if owns_com {
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn read_loop(reader: &IMFSourceReader, pool: &mut DecodePool, stop_flag: &AtomicBool) {
+    while !stop_flag.load(Ordering::Relaxed) {
+        match read_one_sample(reader) {
+            Ok(Some(bytes)) => pool.submit(bytes, Instant::now()),
+            Ok(None) => continue, // stream tick / gap, no sample
+            Err(e) => {
+                if !stop_flag.load(Ordering::Relaxed) {
+                    log::error!("mediafoundation worker: capture error: {:#}", e);
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Blocks for the next sample and copies its bytes out. `Ok(None)` means the
+/// reader returned without a sample (e.g. a stream tick or after a flush).
+fn read_one_sample(reader: &IMFSourceReader) -> Result<Option<Vec<u8>>> {
+    unsafe {
+        let mut flags: u32 = 0;
+        let mut sample = None;
+        reader.ReadSample(
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+            0,
+            None,
+            Some(&mut flags),
+            None,
+            Some(&mut sample),
+        )?;
+
+        if flags & (MF_SOURCE_READERF_ERROR.0 as u32) != 0 {
+            anyhow::bail!("source reader reported a stream error");
+        }
+        if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+            anyhow::bail!("source reader reached end of stream");
+        }
+
+        let Some(sample) = sample else {
+            return Ok(None);
+        };
+        let buffer = sample.ConvertToContiguousBuffer()?;
+
+        let mut buf_ptr: *mut u8 = std::ptr::null_mut();
+        let mut cur_len: u32 = 0;
+        buffer.Lock(&mut buf_ptr, None, Some(&mut cur_len))?;
+        let bytes = std::slice::from_raw_parts(buf_ptr, cur_len as usize).to_vec();
+        buffer.Unlock()?;
+
+        Ok(Some(bytes))
+    }
 }
 
 /// RAII guard for COM initialization/shutdown.
@@ -102,8 +232,9 @@ impl MediaFoundationSource {
         Ok(Self {
             reader,
             current_format: None,
-            _com_initialized: com_guard,
             stats,
+            worker: None,
+            _com_initialized: com_guard,
         })
     }
 }
@@ -272,6 +403,10 @@ impl VideoSource for MediaFoundationSource {
     }
 
     fn set_format(&mut self, format: &CaptureFormat) -> Result<()> {
+        if self.worker.is_some() {
+            anyhow::bail!("Cannot set_format while capture is running; call stop() first");
+        }
+
         unsafe {
             // Find the matching native media type
             let mut index: u32 = 0;
@@ -327,76 +462,55 @@ impl VideoSource for MediaFoundationSource {
     }
 
     fn start(&mut self) -> Result<()> {
-        // Media Foundation's source reader starts delivering samples on ReadSample,
-        // no explicit start needed.
+        if self.worker.is_some() {
+            return Ok(());
+        }
+
+        let format = self
+            .current_format
+            .clone()
+            .context("No format set; call set_format() before capturing")?;
+
+        let (frame_tx, frames) = decoded_channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop_flag);
+        let worker_stats = Arc::clone(&self.stats);
+        let reader = SendReader(self.reader.clone());
+
+        let thread = std::thread::Builder::new()
+            .name("mf-capture".into())
+            .spawn(move || worker_loop(reader, format, frame_tx, worker_stop, worker_stats))
+            .context("Failed to spawn Media Foundation capture thread")?;
+
+        self.worker = Some(WorkerHandle {
+            thread: Some(thread),
+            stop_flag,
+            frames,
+        });
         Ok(())
     }
 
     fn try_next_frame(&mut self) -> Result<Option<Frame>> {
-        // Media Foundation's `ReadSample` blocks until the next sample. We
-        // always return `Some` on success; the render loop handles this the
-        // same way the old blocking `next_frame` did.
-        let current_format = self
-            .current_format
-            .as_ref()
-            .context("No format set; call set_format() before capturing")?;
+        let Some(worker) = self.worker.as_mut() else {
+            anyhow::bail!("Stream not started; call start() before capturing");
+        };
 
-        unsafe {
-            let mut flags: u32 = 0;
-            let mut _timestamp: i64 = 0;
-            let mut _actual_index: u32 = 0;
-            let mut sample = None;
+        let latest = worker
+            .frames
+            .take_latest(&self.stats)
+            .context("Media Foundation capture stopped")?;
 
-            self.reader.ReadSample(
-                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-                0,
-                Some(&mut _actual_index),
-                Some(&mut flags),
-                Some(&mut _timestamp),
-                Some(&mut sample),
-            )?;
-
-            let sample = sample.context("ReadSample returned no sample")?;
-            let buffer = sample.ConvertToContiguousBuffer()?;
-
-            let mut buf_ptr: *mut u8 = std::ptr::null_mut();
-            let mut _max_len: u32 = 0;
-            let mut cur_len: u32 = 0;
-            buffer.Lock(&mut buf_ptr, Some(&mut _max_len), Some(&mut cur_len))?;
-
-            let raw_data = std::slice::from_raw_parts(buf_ptr, cur_len as usize).to_vec();
-
-            buffer.Unlock()?;
-
-            // Decode based on pixel format
-            let (data, width, height) = match current_format.pixel_format {
-                PixelFormat::Mjpeg => crate::capture::format::mjpeg_to_rgb(&raw_data)?,
-                PixelFormat::Yuyv => {
-                    let w = current_format.width;
-                    let h = current_format.height;
-                    let rgb = crate::capture::format::yuyv_to_rgb(&raw_data, w, h);
-                    (rgb, w, h)
-                }
-            };
-
-            self.stats.inc_captured();
-            Ok(Some(Frame {
-                width,
-                height,
-                data: Arc::new(data),
-                pixel_format: FramePixelFormat::Rgb8,
-                timestamp: Instant::now(),
-            }))
-        }
+        Ok(latest.map(|raw| Frame {
+            width: raw.width,
+            height: raw.height,
+            data: Arc::new(raw.data),
+            pixel_format: FramePixelFormat::Rgba8,
+            timestamp: raw.timestamp,
+        }))
     }
 
     fn stop(&mut self) -> Result<()> {
-        // Flush the source reader to stop delivering samples
-        unsafe {
-            self.reader
-                .Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
-                .ok();
-        }
+        self.shutdown_worker();
         Ok(())
     }
 }

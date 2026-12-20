@@ -39,10 +39,15 @@ fn save_png(data: &[u8], width: u32, height: u32, format: FramePixelFormat) -> R
     }
 
     let rgb_data: Vec<u8> = match format {
-        FramePixelFormat::Rgb8 => data.to_vec(),
+        FramePixelFormat::Rgba8 => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .collect(),
         FramePixelFormat::Bgra8 => {
             let mut out = Vec::with_capacity((width * height * 3) as usize);
-            for px in data.chunks_exact(4) {
+            for px in data.as_chunks::<4>().0 {
                 out.push(px[2]); // R
                 out.push(px[1]); // G
                 out.push(px[0]); // B
