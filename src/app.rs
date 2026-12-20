@@ -891,6 +891,7 @@ impl ApplicationHandler for App {
                                         frame.pixel_format,
                                     );
                                 }
+                                self.stats.inc_displayed(false);
                                 self.last_frame_data = Some(frame.data);
                             }
                         }
@@ -971,6 +972,7 @@ impl ApplicationHandler for App {
                                 shown.pixel_format,
                             );
                         }
+                        self.stats.inc_displayed(shown.generated);
                         self.last_frame_data = Some(shown.data);
                     }
                 }
@@ -1273,10 +1275,19 @@ fn draw_stats_overlay(
                             } else {
                                 egui::Color32::from_gray(220)
                             };
+                            let video = if s.displayed_generated_per_sec > 0 {
+                                format!(
+                                    "video {}/s ({} generated)",
+                                    s.displayed_per_sec, s.displayed_generated_per_sec
+                                )
+                            } else {
+                                format!("video {}/s", s.displayed_per_sec)
+                            };
                             ui.label(label(format!(
-                                "captured {}/s   rendered {}/s",
-                                s.captured_per_sec, s.rendered_per_sec
+                                "captured {}/s   {}",
+                                s.captured_per_sec, video
                             )));
+                            ui.label(label(format!("screen redraws {}/s", s.rendered_per_sec)));
                             ui.label(
                                 egui::RichText::new(format!(
                                     "dropped at capture {}/s",
@@ -1306,11 +1317,11 @@ fn draw_stats_overlay(
                             fg.work.as_secs_f64() * 1000.0,
                             fg.delay.as_secs_f64() * 1000.0
                         )));
-                        let warn = fg.late > 0 || fg.skipped > 0;
+                        let warn = fg.late > 0 || fg.skipped > 0 || fg.display_dropped > 0;
                         ui.label(
                             egui::RichText::new(format!(
-                                "generated {}  late {}  skipped {}",
-                                fg.generated, fg.late, fg.skipped
+                                "generated {}  late {}  skipped {}  display-dropped {}",
+                                fg.generated, fg.late, fg.skipped, fg.display_dropped
                             ))
                             .monospace()
                             .size(12.0)

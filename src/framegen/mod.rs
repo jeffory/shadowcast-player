@@ -113,6 +113,8 @@ impl FrameGenConfig {
 
 /// A frame ready to be shown.
 pub struct ShownFrame {
+    /// True for interpolated frames, false for captured ones.
+    pub generated: bool,
     pub data: Arc<Vec<u8>>,
     pub width: u32,
     pub height: u32,
@@ -143,6 +145,9 @@ struct Shared {
     /// Source pairs passed through without interpolation because the
     /// backend was behind.
     skipped: AtomicU64,
+    /// Frames skipped at display time because more were due than redraws
+    /// could show (the screen refreshes slower than the output rate).
+    display_dropped: AtomicU64,
     error: Mutex<Option<String>>,
     /// Tells the worker to exit. The input channel can't signal that by
     /// closing, because a capture tap may still hold a sender.
@@ -159,6 +164,7 @@ pub struct FrameGenStats {
     pub generated: u64,
     pub late: u64,
     pub skipped: u64,
+    pub display_dropped: u64,
 }
 
 pub struct FrameGenStage {
@@ -251,17 +257,34 @@ impl FrameGenStage {
         }
     }
 
-    /// Returns the newest frame whose display time has come, if any changed
-    /// since the last call. Called once per redraw.
+    /// Returns the next frame to show, if one has fallen due. Called once
+    /// per redraw.
+    ///
+    /// Frames are shown one per redraw, oldest first: timestamp jitter often
+    /// makes two frames fall due within one refresh interval, and showing
+    /// only the newer would silently discard the other (at 2x on a 155 Hz
+    /// screen that lost ~30% of frames). One frame of backlog is allowed;
+    /// beyond that the oldest are skipped so latency stays bounded.
     pub fn poll(&mut self, now: Instant) -> Option<ShownFrame> {
         while let Ok(s) = self.output_rx.try_recv() {
             self.pending.push_back(s);
         }
-        let mut shown = None;
-        while self.pending.front().is_some_and(|s| s.present_at <= now) {
-            shown = self.pending.pop_front().map(|s| s.frame);
+        let due = self
+            .pending
+            .iter()
+            .take_while(|s| s.present_at <= now)
+            .count();
+        let skip = due.saturating_sub(2);
+        if skip > 0 {
+            self.pending.drain(..skip);
+            self.shared
+                .display_dropped
+                .fetch_add(skip as u64, Ordering::Relaxed);
         }
-        shown
+        if due == 0 {
+            return None;
+        }
+        self.pending.pop_front().map(|s| s.frame)
     }
 
     /// Set if the backend failed to load or run; the stage then stops.
@@ -279,6 +302,7 @@ impl FrameGenStage {
             generated: s.generated.load(Ordering::Relaxed),
             late: s.late.load(Ordering::Relaxed),
             skipped: s.skipped.load(Ordering::Relaxed),
+            display_dropped: s.display_dropped.load(Ordering::Relaxed),
         }
     }
 }
@@ -381,6 +405,7 @@ fn worker(
                     shared.generated.fetch_add(1, Ordering::Relaxed);
                     send(
                         ShownFrame {
+                            generated: true,
                             data: Arc::new(buf),
                             width: input.width,
                             height: input.height,
@@ -433,6 +458,7 @@ fn worker(
 
 fn real_frame(input: &Input) -> ShownFrame {
     ShownFrame {
+        generated: false,
         data: Arc::clone(&input.data),
         width: input.width,
         height: input.height,
@@ -471,6 +497,48 @@ mod tests {
     fn invalid_multiplier_falls_back_to_2x() {
         let table: toml::Table = toml::from_str("multiplier = 7").unwrap();
         assert_eq!(FrameGenConfig::from_table(Some(&table)).multiplier, 2);
+    }
+
+    /// Two frames due in the same redraw are shown on consecutive redraws,
+    /// not collapsed into one; a deeper backlog is trimmed to one extra.
+    #[test]
+    fn poll_shows_due_frames_one_per_redraw() {
+        let config = FrameGenConfig {
+            enabled: true,
+            backend: "blend".into(),
+            multiplier: 2,
+            backend_settings: toml::Table::new(),
+        };
+        let mut stage = FrameGenStage::start(&config, 2).unwrap();
+        let now = Instant::now();
+        let frame = |v: u8, at: Instant| Scheduled {
+            frame: ShownFrame {
+                generated: false,
+                data: Arc::new(vec![v]),
+                width: 1,
+                height: 1,
+                pixel_format: FramePixelFormat::Rgba8,
+            },
+            present_at: at,
+        };
+        let past = now - Duration::from_millis(5);
+        stage.pending.push_back(frame(1, past));
+        stage.pending.push_back(frame(2, past));
+        stage
+            .pending
+            .push_back(frame(3, now + Duration::from_secs(1)));
+        assert_eq!(stage.poll(now).unwrap().data[0], 1);
+        assert_eq!(stage.poll(now).unwrap().data[0], 2);
+        assert!(stage.poll(now).is_none());
+
+        // Four due at once: the two oldest are skipped.
+        stage.pending.clear();
+        for v in 1..=4 {
+            stage.pending.push_back(frame(v, past));
+        }
+        assert_eq!(stage.poll(now).unwrap().data[0], 3);
+        assert_eq!(stage.poll(now).unwrap().data[0], 4);
+        assert_eq!(stage.stats().display_dropped, 2);
     }
 
     /// A live tap keeps a sender to the worker's input; dropping the stage
