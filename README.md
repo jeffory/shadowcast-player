@@ -84,11 +84,13 @@ Keep the `shadowcast-player` binary and the `lib/` folder together — the binar
 ### macOS
 
 ```bash
-tar xzf shadowcast-player-macos-aarch64.tar.gz
-./shadowcast-player
+mkdir shadowcast-player && tar xzf shadowcast-player-macos-aarch64.tar.gz -C shadowcast-player
+cd shadowcast-player && ./shadowcast-player
 ```
 
-If Gatekeeper blocks the unsigned binary, clear its quarantine flag: `xattr -dr com.apple.quarantine shadowcast-player`.
+Keep the `shadowcast-player` binary and the `lib/` folder together. The binary loads its FFmpeg libraries from `./lib`, so Homebrew is not needed.
+
+If Gatekeeper blocks the unsigned binary or its libraries, clear the quarantine flag on the whole folder (run this inside it): `xattr -dr com.apple.quarantine .`
 
 ### Windows
 

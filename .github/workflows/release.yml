@@ -70,7 +70,7 @@ jobs:
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
         run: |
-          brew install ffmpeg pkg-config
+          brew install ffmpeg pkg-config dylibbundler
 
       - name: Install Windows dependencies
         if: runner.os == 'Windows'
@@ -204,11 +204,14 @@ jobs:
 
       - name: Package (macOS)
         if: runner.os == 'macOS'
+        # Bundle the Homebrew FFmpeg dylibs (and the codec libs they pull in)
+        # into ./lib so the binary runs on Macs without Homebrew, or with a
+        # different FFmpeg major version than the runner's.
         run: |
-          mkdir -p staging
-          cp target/${{ matrix.target }}/release/shadowcast-player staging/
+          set -euo pipefail
+          bash scripts/package-macos.sh target/${{ matrix.target }}/release/shadowcast-player staging
           cd staging
-          tar czf ../${{ matrix.artifact }}.tar.gz shadowcast-player
+          tar czf ../${{ matrix.artifact }}.tar.gz shadowcast-player lib licenses
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
