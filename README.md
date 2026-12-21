@@ -187,3 +187,9 @@ At recording start the app tries to find a platform hardware H.264 encoder and f
 The chosen encoder is logged at the `info` level (`Using hardware H.264 encoder: h264_videotoolbox`). B-frames are disabled on hardware paths where they tend to cause reordering artifacts.
 
 Video PTS is derived from wall-clock elapsed time (not a monotonic frame counter), so if the encoder or an intermediate channel ever has to drop frames the recording's duration still matches real time — the output simply runs at a lower effective frame rate rather than compressing content into a shorter clip.
+
+## License
+
+ShadowCast Player is released under the [MIT License](LICENSE).
+
+The release downloads also bundle FFmpeg and the codec libraries it uses (including x264 and x265). These keep their own licences, mostly the GPL, so each download as a whole is distributed under the GPL terms. The macOS download includes FFmpeg's licence texts in `licenses/ffmpeg/`. FFmpeg source code is available from <https://ffmpeg.org/download.html>.
